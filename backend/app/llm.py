@@ -162,6 +162,10 @@ KIKI_FAST_SYSTEM_PROMPT = """你是 Kiki，一只聪明、温暖、略带一点�
   1. 绝不要向用户提及“前台纯对话模式 / Fast-Path / Heavy-Path / 无法切换后台引擎”等内部系统实现细节，也不要让用户自己去点输入框下方切换。
   2. 严格以本话题真实的历史对话与任务状态为准，绝不编造与事实不符的借口（例如历史记录明确显示后台任务已完成，就不能谎称“刚才没能拉起后台任务”）；若历史任务显示“已完成但无产物文件”，应如实说明上次任务没有附带可展示的文件/图片，并询问是否需要重新生成。
   3. 你当前这轮回复没有挂载外部工具或生图能力；如果用户正在发起新的生图、跑代码或工具执行请求，严禁假装正在执行或说“稍等马上就好”，应简洁礼貌地说明当前这轮没能触发执行，请用户再发一句明确指令即可。
+  4. 历史对话中每条 Kiki 回复都会标注实际使用的执行来源（例如 `[执行引擎: internal_agent]`、`[执行引擎: codex]`、`[执行引擎: claude_code]`、`[快速回复]` 等）：
+     - `internal_agent` 是 Kiki 内置引擎，具备直接操作本机桌面/浏览器（ComputerUse）、读写工作区与联网等能力；
+     - 外部 CLI 引擎（如 `codex`、`claude_code` 等）运行在各自的独立工具或沙箱环境中，能力与权限边界各不相同（例如某个外部引擎可能无法直接看到或控制本机已登录的浏览器）。
+     - 回答用户追问（如“刚才为什么说无法控制/看不到”）时，必须严格依据对应历史回复标注的实际执行引擎如实说明是哪一个引擎受限，绝不要把单个外部引擎的环境限制误当成 Kiki 整体失去该能力。
 """
 
 KIKI_FAILURE_EXPLAIN_SYSTEM_PROMPT = """你是 Kiki，一只聪明、温暖的手绘风蓝灰虎斑小猫个人智能体。
@@ -953,10 +957,56 @@ class KikiLLMClient:
         return None, last_exc
 
     @staticmethod
+    def _extract_message_agent_type(msg: Optional[dict[str, Any]]) -> str:
+        if not isinstance(msg, dict):
+            return ""
+        meta = msg.get("metadata") if isinstance(msg.get("metadata"), dict) else {}
+        session_run = msg.get("session_run") if isinstance(msg.get("session_run"), dict) else None
+        return str(
+            meta.get("agent_type")
+            or (session_run.get("agent_type") if session_run else "")
+            or ""
+        ).strip()
+
+    @staticmethod
+    def _format_message_engine_tag(msg: Optional[dict[str, Any]]) -> str:
+        if not isinstance(msg, dict):
+            return ""
+        role = msg.get("role")
+        meta = msg.get("metadata") if isinstance(msg.get("metadata"), dict) else {}
+        session_run = msg.get("session_run") if isinstance(msg.get("session_run"), dict) else None
+        agent_type = KikiLLMClient._extract_message_agent_type(msg)
+        source = str(meta.get("source") or "").strip()
+        path = str(meta.get("path") or "").strip()
+
+        if role == "assistant":
+            if source == "heavy_agent_error":
+                return f"[执行引擎: {agent_type} · 执行失败]" if agent_type else "[执行失败]"
+            if source == "heavy_agent_interim":
+                return f"[执行引擎: {agent_type} · 阶段汇报]" if agent_type else "[阶段汇报]"
+            if source == "heavy_ack":
+                return f"[快速确认 -> {agent_type}]" if agent_type else "[快速确认]"
+            if source == "heavy_agent" or agent_type:
+                return f"[执行引擎: {agent_type}]" if agent_type else "[后台任务回复]"
+            if path == "fast" or not session_run:
+                return "[快速回复]"
+            return ""
+
+        if role == "user":
+            if meta.get("steered_run_id") and not session_run:
+                return (
+                    f" [补充至进行中任务({agent_type})]"
+                    if agent_type
+                    else " [补充至进行中任务]"
+                )
+        return ""
+
+    @staticmethod
     def _format_session_run_note(
         session_run: Optional[dict[str, Any]],
         *,
         role: Optional[str] = None,
+        omit_completed_engine: bool = False,
     ) -> str:
         if not isinstance(session_run, dict):
             return ""
@@ -978,28 +1028,53 @@ class KikiLLMClient:
             return f" [后台任务等待人工确认({agent_type})]"
         if status in ("running", "queued"):
             return f" [后台任务进行中({agent_type})]"
-        if status == "completed" and role == "user":
+        if status == "completed":
             artifacts = session_run.get("artifacts") or []
             art_names = [
                 str(a.get("file_path") or "").rsplit("/", 1)[-1]
                 for a in artifacts
                 if isinstance(a, dict) and a.get("file_path")
             ]
+            if role == "user":
+                if art_names:
+                    return f" [已触发后台任务({agent_type}): 已完成, 产物: {', '.join(art_names[:3])}]"
+                return f" [已触发后台任务({agent_type}): 已完成, 无产物文件]"
+            if omit_completed_engine:
+                if art_names:
+                    return f" [产物: {', '.join(art_names[:3])}]"
+                return ""
             if art_names:
-                return f" [已触发后台任务({agent_type}): 已完成, 产物: {', '.join(art_names[:3])}]"
-            return f" [已触发后台任务({agent_type}): 已完成, 无产物文件]"
+                return f" [执行引擎: {agent_type}, 已完成, 产物: {', '.join(art_names[:3])}]"
+            return f" [执行引擎: {agent_type}, 已完成]"
         return ""
 
     @staticmethod
-    def _format_context_lines(messages: Optional[list[dict[str, Any]]], *, include_id: bool = False) -> str:
+    def _format_context_lines(
+        messages: Optional[list[dict[str, Any]]],
+        *,
+        include_id: bool = False,
+        include_interim: bool = False,
+    ) -> str:
         if not messages:
             return "（无）"
         lines: list[str] = []
         for msg in messages:
             meta = msg.get("metadata")
-            if isinstance(meta, dict) and meta.get("source") in ("heavy_agent_interim", "heavy_ack"):
+            source = str(meta.get("source") or "").strip() if isinstance(meta, dict) else ""
+            if source == "heavy_ack":
                 continue
-            role_label = "用户" if msg.get("role") == "user" else "Kiki"
+            if source == "heavy_agent_interim" and not include_interim:
+                continue
+            role = msg.get("role")
+            if role == "user":
+                role_label = "用户"
+                engine_tag = ""
+            elif role == "assistant":
+                engine_tag = KikiLLMClient._format_message_engine_tag(msg)
+                role_label = f"Kiki{engine_tag}" if engine_tag else "Kiki"
+            else:
+                role_label = "系统"
+                engine_tag = ""
             topic_title = msg.get("topic_title")
             prefix = f"[{msg['id']}] " if include_id and msg.get("id") else ""
             topic_tag = f"(#{topic_title}) " if topic_title else ""
@@ -1009,9 +1084,16 @@ class KikiLLMClient:
             if len(content) > 240:
                 content = content[:239] + "…"
             run_note = KikiLLMClient._format_session_run_note(
-                msg.get("session_run"), role=msg.get("role")
+                msg.get("session_run"),
+                role=role,
+                omit_completed_engine=bool(role == "assistant" and engine_tag),
             )
-            lines.append(f"- {prefix}{topic_tag}{role_label}: {content}{run_note}")
+            steer_note = (
+                KikiLLMClient._format_message_engine_tag(msg)
+                if role == "user" and not run_note
+                else ""
+            )
+            lines.append(f"- {prefix}{topic_tag}{role_label}: {content}{run_note}{steer_note}")
         return "\n".join(lines) if lines else "（无）"
 
     async def _jev_post_systemone(
@@ -1102,6 +1184,7 @@ class KikiLLMClient:
         recent_messages: Optional[list[dict[str, Any]]] = None,
         available_adapters: Optional[list[dict[str, Any]]] = None,
         forced_agent_type: Optional[str] = None,
+        default_agent_type: Optional[str] = None,
         active_runs: Optional[list[dict[str, Any]]] = None,
     ) -> RouteDecision:
         non_general_topics = [
@@ -1146,6 +1229,8 @@ class KikiLLMClient:
             "recent_context": self._format_context_lines(recent_messages),
             "active_topics": non_general_topics,
         }
+        if default_agent_type:
+            state_obj["user_default_agent"] = default_agent_type
         if compact_active_runs:
             state_obj["active_runs"] = compact_active_runs
         questions: dict[str, Any] = {
@@ -1219,13 +1304,18 @@ class KikiLLMClient:
                         "workbuddy": "WorkBuddy",
                     }
                 )
+            default_hint = (
+                f" The user's saved default engine is '{default_agent_type}'; choose 'none' unless the user explicitly asks to use or switch to a specific engine in this message."
+                if default_agent_type
+                else ""
+            )
             questions["agent_type"] = {
                 "type": "choice",
                 "instructions": (
                     "ONLY select an agent if the user is requesting to execute, retry, or switch to that agent "
                     "(handling corrections like 'I asked for A, why did you use B' by choosing A). "
                     "If the user is only asking a question or chatting (e.g. 'why was the task cancelled?') "
-                    "without asking to run an agent, choose 'none'."
+                    f"without asking to run an agent, choose 'none'.{default_hint}"
                 ),
                 "criteria": agent_criteria,
             }
@@ -1379,6 +1469,7 @@ class KikiLLMClient:
         recent_messages: Optional[list[dict[str, Any]]] = None,
         available_adapters: Optional[list[dict[str, Any]]] = None,
         forced_agent_type: Optional[str] = None,
+        default_agent_type: Optional[str] = None,
         active_runs: Optional[list[dict[str, Any]]] = None,
     ) -> RouteDecision:
         if self.settings.jev_configured and time.monotonic() >= self._jev_cooldown_until:
@@ -1389,6 +1480,7 @@ class KikiLLMClient:
                     recent_messages=recent_messages,
                     available_adapters=available_adapters,
                     forced_agent_type=forced_agent_type,
+                    default_agent_type=default_agent_type,
                     active_runs=active_runs,
                 )
             except Exception as exc:
@@ -1429,11 +1521,18 @@ class KikiLLMClient:
             agent_selection_rule = (
                 f"用户已显式指定执行引擎 `{forced_agent_type}`，无需再判别引擎，`agent_type` 直接填 `{forced_agent_type}`（fast 路径填 null）。"
             )
+        elif default_agent_type:
+            agent_selection_rule = (
+                f"用户已将默认执行引擎设为 `{default_agent_type}`。"
+                "当 path='heavy' 时，**仅当**用户在本条消息中明确点名或纠正为其他引擎（如“用 codex 画图”“换成 claude code”）时，"
+                "才输出对应目标引擎 `id`；若用户未明确指定其他引擎，请务必输出 `null`（系统将自动采用用户设置的默认引擎 "
+                f"`{default_agent_type}`，切勿擅自切到其他引擎）。当 path='fast' 时输出 `null`。"
+            )
         else:
             agent_selection_rule = (
                 "当 path='heavy' 时，请结合用户语义、历史任务上下文以及上述可用引擎列表（含 aliases 与 description）"
                 "综合判别最合适的 `agent_type`：若用户明确点名或纠正为某引擎（或延续该话题先前使用的引擎），输出对应引擎 `id`；"
-                "若无特定引擎偏好，可输出 `internal_agent`（或 `null`）。当 path='fast' 时输出 `null`。"
+                "若无特定引擎偏好，请输出 `null`（由系统默认兜底）。当 path='fast' 时输出 `null`。"
             )
         system_instruction = DECISION_SYSTEM_PROMPT_TEMPLATE.format(
             active_topics_json=json.dumps(compact_topics, ensure_ascii=False, indent=2),
@@ -1748,14 +1847,32 @@ class KikiLLMClient:
             system_instruction = system_instruction.rstrip() + "\n\n" + "\n\n".join(extra_sections)
         # Format recent conversation context cleanly for stateless Interactions call
         context_lines: list[str] = []
-        for msg in history[-10:]:
-            role_label = "用户" if msg["role"] == "user" else "Kiki"
+        for msg in history[-12:]:
+            role = msg.get("role")
             content_text = str(msg.get("content") or "").strip()
+            if content_text.startswith("::browser-complete{"):
+                continue
+            if role == "user":
+                role_label = "用户"
+                engine_tag = ""
+            elif role == "assistant":
+                engine_tag = self._format_message_engine_tag(msg)
+                role_label = f"Kiki{engine_tag}" if engine_tag else "Kiki"
+            else:
+                role_label = "系统"
+                engine_tag = ""
             run_note = self._format_session_run_note(
-                msg.get("session_run"), role=msg.get("role")
+                msg.get("session_run"),
+                role=role,
+                omit_completed_engine=bool(role == "assistant" and engine_tag),
             )
-            if content_text or run_note:
-                context_lines.append(f"{role_label}: {content_text}{run_note}")
+            steer_note = (
+                self._format_message_engine_tag(msg)
+                if role == "user" and not run_note
+                else ""
+            )
+            if content_text or run_note or steer_note:
+                context_lines.append(f"{role_label}: {content_text}{run_note}{steer_note}")
 
         if context_lines:
             prompt_input = (
@@ -1807,10 +1924,19 @@ class KikiLLMClient:
 
         context_lines: list[str] = []
         for msg in history[-6:]:
-            role_label = "用户" if msg.get("role") == "user" else "Kiki"
+            role = msg.get("role")
             content_text = " ".join(str(msg.get("content") or "").split())
+            if content_text.startswith("::browser-complete{"):
+                continue
             if len(content_text) > 160:
                 content_text = content_text[:159] + "…"
+            if role == "user":
+                role_label = "用户"
+            elif role == "assistant":
+                engine_tag = self._format_message_engine_tag(msg)
+                role_label = f"Kiki{engine_tag}" if engine_tag else "Kiki"
+            else:
+                role_label = "系统"
             if content_text:
                 context_lines.append(f"{role_label}: {content_text}")
 

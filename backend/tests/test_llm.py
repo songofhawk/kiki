@@ -909,3 +909,219 @@ async def test_jev_low_confidence_create_guards_recent_followup(
     assert d2.new_topic_title == "查一下明天上海的航班价格"
 
 
+@pytest.mark.asyncio
+async def test_format_context_lines_and_fast_reply_always_include_agent_engine(
+    tmp_path: Path,
+) -> None:
+    settings = _make_settings(tmp_path)
+    llm = KikiLLMClient(settings)
+
+    history = [
+        {
+            "id": "m1",
+            "topic_title": "公众号草稿发布",
+            "role": "user",
+            "content": "帮我把文章填到公众号草稿箱",
+            "metadata": {"path": "heavy", "agent_type": "internal_agent"},
+            "session_run": {
+                "id": "run-1",
+                "agent_type": "internal_agent",
+                "status": "completed",
+                "artifacts": [{"file_path": "/tmp/draft.png"}],
+            },
+        },
+        {
+            "id": "m2",
+            "topic_title": "公众号草稿发布",
+            "role": "assistant",
+            "content": "已经在本地 Chrome 公众号后台填好正文和标题。",
+            "metadata": {
+                "path": "heavy",
+                "source": "heavy_agent",
+                "agent_type": "internal_agent",
+            },
+            "session_run": {
+                "id": "run-1",
+                "agent_type": "internal_agent",
+                "status": "completed",
+                "artifacts": [{"file_path": "/tmp/draft.png"}],
+            },
+        },
+        {
+            "id": "m3",
+            "topic_title": "公众号草稿发布",
+            "role": "assistant",
+            "content": "收到，我这就用 Codex 帮你看看封面图~",
+            "metadata": {
+                "path": "heavy",
+                "source": "heavy_ack",
+                "agent_type": "codex",
+            },
+        },
+        {
+            "id": "m4",
+            "topic_title": "公众号草稿发布",
+            "role": "assistant",
+            "content": "正在检查本地环境...",
+            "metadata": {
+                "path": "heavy",
+                "source": "heavy_agent_interim",
+                "agent_type": "codex",
+            },
+        },
+        {
+            "id": "m5",
+            "topic_title": "公众号草稿发布",
+            "role": "assistant",
+            "content": "当前沙箱环境无法操作已登录的公众号后台。",
+            "metadata": {
+                "path": "heavy",
+                "source": "heavy_agent",
+                "agent_type": "codex",
+            },
+            "session_run": {
+                "id": "run-2",
+                "agent_type": "codex",
+                "status": "completed",
+                "artifacts": [],
+            },
+        },
+        {
+            "id": "m6",
+            "topic_title": "公众号草稿发布",
+            "role": "assistant",
+            "content": "Codex 执行失败：额度已达上限。",
+            "metadata": {
+                "path": "heavy",
+                "source": "heavy_agent_error",
+                "agent_type": "codex",
+            },
+            "session_run": {
+                "id": "run-3",
+                "agent_type": "codex",
+                "status": "failed",
+                "error_message": "usage limit",
+            },
+        },
+        {
+            "id": "m7",
+            "topic_title": "公众号草稿发布",
+            "role": "assistant",
+            "content": "好的喵，需要我继续处理吗？",
+            "metadata": {"path": "fast"},
+        },
+    ]
+
+    # _format_session_run_note also reports completed engine for assistant role
+    note = KikiLLMClient._format_session_run_note(
+        {"agent_type": "codex", "status": "completed", "artifacts": []},
+        role="assistant",
+    )
+    assert "codex" in note
+
+    # _format_context_lines default (Router): includes engine tags, excludes interim/ack
+    formatted_router = KikiLLMClient._format_context_lines(history)
+    assert "Kiki[执行引擎: internal_agent]: 已经在本地 Chrome 公众号后台填好正文和标题。" in formatted_router
+    assert "Kiki[执行引擎: codex]: 当前沙箱环境无法操作已登录的公众号后台。" in formatted_router
+    assert "Kiki[执行引擎: codex · 执行失败]: Codex 执行失败：额度已达上限。" in formatted_router
+    assert "Kiki[快速回复]: 好的喵，需要我继续处理吗？" in formatted_router
+    assert "正在检查本地环境" not in formatted_router
+
+    # _format_context_lines with include_interim=True (Heavy-Path history): includes interim tag
+    formatted_heavy = KikiLLMClient._format_context_lines(history, include_interim=True)
+    assert "Kiki[执行引擎: codex · 阶段汇报]: 正在检查本地环境..." in formatted_heavy
+
+    # stream_fast_reply passes all engine tags and multi-engine guidance to the LLM
+    captured: list[dict[str, Any]] = []
+
+    async def _ok_stream():
+        yield SimpleNamespace(
+            event_type="step.delta",
+            delta=SimpleNamespace(type="text", text="刚才那步是 codex 执行的喵"),
+        )
+
+    async def handler(kwargs: dict[str, Any]) -> Any:
+        captured.append(kwargs)
+        return _ok_stream()
+
+    _attach_stub_client(llm, handler)
+    chunks = [
+        c
+        async for c in llm.stream_fast_reply(
+            "刚才为什么说看不到浏览器？",
+            history=history,
+            topic_title="公众号草稿发布",
+        )
+    ]
+    assert "".join(chunks) == "刚才那步是 codex 执行的喵"
+    assert len(captured) == 1
+    prompt_input = captured[0]["input"]
+    sys_inst = captured[0]["system_instruction"]
+    assert "Kiki[执行引擎: internal_agent]: 已经在本地 Chrome 公众号后台填好正文和标题。" in prompt_input
+    assert "Kiki[快速确认 -> codex]: 收到，我这就用 Codex 帮你看看封面图~" in prompt_input
+    assert "Kiki[执行引擎: codex · 阶段汇报]: 正在检查本地环境..." in prompt_input
+    assert "Kiki[执行引擎: codex]: 当前沙箱环境无法操作已登录的公众号后台。" in prompt_input
+    assert "Kiki[执行引擎: codex · 执行失败]: Codex 执行失败：额度已达上限。" in prompt_input
+    assert "Kiki[快速回复]: 好的喵，需要我继续处理吗？" in prompt_input
+    assert "internal_agent" in sys_inst
+    assert "codex" in sys_inst
+
+
+@pytest.mark.asyncio
+async def test_route_message_passes_default_agent_type_to_prompt_and_jev(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Gemini/JSON prompt path
+    settings = _make_settings(tmp_path)
+    llm = KikiLLMClient(settings)
+    captured_gemini: list[dict[str, Any]] = []
+
+    async def gemini_handler(kwargs: dict[str, Any]) -> Any:
+        captured_gemini.append(kwargs)
+        return SimpleNamespace(
+            output_text=(
+                '{"path":"heavy","topic_action":"create","topic_id":null,'
+                '"new_topic_title":"默认引擎测试","agent_type":null,'
+                '"confidence":0.95,"reasoning":"ok"}'
+            )
+        )
+
+    _attach_stub_client(llm, gemini_handler)
+    await llm.route_message(
+        "帮我检查一下草稿箱",
+        active_topics=[],
+        default_agent_type="internal_agent",
+    )
+    assert len(captured_gemini) == 1
+    assert "internal_agent" in captured_gemini[0]["system_instruction"]
+    assert "默认执行引擎设为 `internal_agent`" in captured_gemini[0]["system_instruction"]
+
+    # 2. Jev path
+    jev_settings = _make_settings(tmp_path, jev_api_key="jev-key", jev_model="jev-latest")
+    jev_llm = KikiLLMClient(jev_settings)
+    captured_jev: list[dict[str, Any]] = []
+
+    async def fake_jev_post(payload: dict[str, Any], *, timeout: float = 10.0) -> dict[str, Any]:
+        captured_jev.append(payload)
+        return {
+            "model": "jev-1.14.0",
+            "answers": {
+                "path": {"type": "choice", "choice": "heavy", "probabilities": {"fast": 0.1, "heavy": 0.9}},
+                "topic_action": {"type": "choice", "choice": "create", "probabilities": {"create": 0.9}},
+                "agent_type": {"type": "choice", "choice": "none", "probabilities": {"none": 0.9}},
+            },
+        }
+
+    monkeypatch.setattr(jev_llm, "_jev_post_systemone", fake_jev_post)
+    await jev_llm.route_message(
+        "帮我检查一下草稿箱",
+        active_topics=[],
+        default_agent_type="codex",
+    )
+    assert len(captured_jev) == 1
+    assert captured_jev[0]["state"]["user_default_agent"] == "codex"
+    assert "codex" in captured_jev[0]["questions"]["agent_type"]["instructions"]
+
+
+

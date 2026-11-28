@@ -253,7 +253,10 @@ class AdapterContext:
                 return self.user_content
             return "\n".join(header_parts) + f"\n\n用户当前任务：{self.user_content}"
 
-        history_text = KikiLLMClient._format_context_lines(self.history[-max_history:])
+        history_text = KikiLLMClient._format_context_lines(
+            self.history[-max_history:],
+            include_interim=True,
+        )
         header = "\n".join(header_parts)
         return (
             f"{header}\n"

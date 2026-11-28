@@ -302,6 +302,15 @@ class AdapterInfoResponse(BaseModel):
     aliases: list[str] = Field(default_factory=list)
 
 
+class AppSettingsResponse(BaseModel):
+    default_agent: str = "auto"
+    fallback_agent: str = "internal_agent"
+
+
+class AppSettingsUpdateRequest(BaseModel):
+    default_agent: Optional[str] = None
+
+
 class ChatRequest(BaseModel):
     content: str = Field(min_length=1)
     focus_topic_id: Optional[str] = None

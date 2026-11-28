@@ -1518,3 +1518,165 @@ async def test_chat_quote_user_and_assistant_message_locks_target_topic(tmp_path
             )
             assert res_missing.status_code == 404
 
+
+@pytest.mark.asyncio
+async def test_default_agent_settings_persistence_and_routing_priority(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app.adapters.codex import CodexAdapter
+    from app.adapters.claude_code import ClaudeCodeAdapter
+
+    monkeypatch.setattr(CodexAdapter, "resolve_binary", lambda self: None)
+    monkeypatch.setattr(ClaudeCodeAdapter, "resolve_binary", lambda self: None)
+
+    app, db, _bus, fake_llm, db_path = _build_test_app(tmp_path)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        # 1. Default starts as "auto"
+        s0 = await client.get("/api/settings")
+        assert s0.status_code == 200
+        assert s0.json()["default_agent"] == "auto"
+
+        # 2. Invalid agent returns 400
+        bad = await client.patch("/api/settings", json={"default_agent": "nonexistent_engine"})
+        assert bad.status_code == 400
+
+        # 3. Alias normalization + persistence in SQLite
+        s1 = await client.patch("/api/settings", json={"default_agent": "claude-code"})
+        assert s1.status_code == 200
+        assert s1.json()["default_agent"] == "claude_code"
+
+        # Re-open SQLite DB directly to confirm persistence
+        db_check = Database(db_path)
+        assert db_check.get_setting("default_agent") == "claude_code"
+        db_check.close()
+
+        # 4. Set default_agent = "codex"; heavy chat with agent_type=None uses codex
+        s2 = await client.patch("/api/settings", json={"default_agent": "codex"})
+        assert s2.status_code == 200
+        assert s2.json()["default_agent"] == "codex"
+
+        fake_llm.next_decision = RouteDecision(
+            path="heavy",
+            topic_action="create",
+            topic_id=None,
+            new_topic_title="公众号草稿任务",
+            agent_type=None,
+            confidence=0.92,
+            reasoning="重型任务无口头指定引擎",
+        )
+        r1 = await client.post("/api/chat", json={"content": "帮我检查一下代码"})
+        assert r1.status_code == 200
+        d1 = r1.json()
+        topic_id = d1["topic"]["id"]
+        assert d1["session_run"]["agent_type"] == "codex"
+        assert d1["route_decision"]["agent_type"] == "codex"
+        assert d1["assistant_message"]["metadata"]["agent_type"] == "codex"
+        await _wait_for_run_status(client, d1["session_run"]["id"], {"completed", "failed"})
+
+        # 5. Switch default to internal_agent: reusing topic whose previous run was codex
+        #    now defaults to user's saved default (internal_agent) rather than drifting to codex
+        s3 = await client.patch("/api/settings", json={"default_agent": "internal_agent"})
+        assert s3.status_code == 200
+        assert s3.json()["default_agent"] == "internal_agent"
+
+        fake_llm.next_decision = RouteDecision(
+            path="heavy",
+            topic_action="reuse",
+            topic_id=topic_id,
+            new_topic_title=None,
+            agent_type=None,
+            confidence=0.94,
+            reasoning="延续话题且未指定引擎",
+        )
+        r2 = await client.post(
+            "/api/chat",
+            json={"content": "继续把正文填到草稿箱", "focus_topic_id": topic_id},
+        )
+        assert r2.status_code == 200
+        d2 = r2.json()
+        assert d2["session_run"]["agent_type"] == "internal_agent"
+        await _wait_for_run_status(client, d2["session_run"]["id"], {"completed", "failed"})
+
+        # 6. Verbal override (Decision Model returns codex) still beats saved default (internal_agent)
+        fake_llm.next_decision = RouteDecision(
+            path="heavy",
+            topic_action="reuse",
+            topic_id=topic_id,
+            new_topic_title=None,
+            agent_type="codex",
+            confidence=0.95,
+            reasoning="用户口头指定用 codex 画图",
+        )
+        r3 = await client.post(
+            "/api/chat",
+            json={"content": "用 codex 帮我画一张封面图", "focus_topic_id": topic_id},
+        )
+        assert r3.status_code == 200
+        assert r3.json()["session_run"]["agent_type"] == "codex"
+        await _wait_for_run_status(client, r3.json()["session_run"]["id"], {"completed", "failed"})
+
+        # 7. Per-message dropdown override (req.agent_type="claude_code") beats both default & router
+        fake_llm.next_decision = RouteDecision(
+            path="heavy",
+            topic_action="reuse",
+            topic_id=topic_id,
+            new_topic_title=None,
+            agent_type="codex",
+            confidence=0.9,
+            reasoning="默认路由",
+        )
+        r4 = await client.post(
+            "/api/chat",
+            json={
+                "content": "单次切到 Claude Code 试试",
+                "focus_topic_id": topic_id,
+                "agent_type": "claude_code",
+            },
+        )
+        assert r4.status_code == 200
+        assert r4.json()["session_run"]["agent_type"] == "claude_code"
+        await _wait_for_run_status(client, r4.json()["session_run"]["id"], {"completed", "failed"})
+
+        # 8. Quoting an assistant message produced by codex includes engine tag in prompt content
+        codex_msg = db.create_message(
+            topic_id=topic_id,
+            role="assistant",
+            content="当前沙箱无法访问本地浏览器",
+            metadata={"path": "heavy", "source": "heavy_agent", "agent_type": "codex"},
+        )
+        captured_fast: list[str] = []
+        orig_stream = fake_llm.stream_fast_reply
+
+        async def _capture_fast(content: str, history: list[dict[str, Any]], topic_title: str):
+            captured_fast.append(content)
+            async for chunk in orig_stream(content, history, topic_title):
+                yield chunk
+
+        fake_llm.stream_fast_reply = _capture_fast  # type: ignore[method-assign]
+        fake_llm.next_decision = RouteDecision(
+            path="fast",
+            topic_action="reuse",
+            topic_id=topic_id,
+            new_topic_title=None,
+            confidence=0.95,
+            reasoning="询问原因",
+        )
+        r5 = await client.post(
+            "/api/chat",
+            json={"content": "为什么看不到浏览器？", "quoted_message_id": codex_msg["id"]},
+        )
+        assert r5.status_code == 200
+        await asyncio.sleep(0.05)
+        assert captured_fast
+        assert "[执行引擎: codex]" in captured_fast[-1]
+
+        # 9. Resetting default_agent back to "auto" works
+        s4 = await client.patch("/api/settings", json={"default_agent": "auto"})
+        assert s4.status_code == 200
+        assert s4.json()["default_agent"] == "auto"
+
+

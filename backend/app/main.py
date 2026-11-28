@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from .adapters import AdapterRegistry, create_default_registry
 from .auth import AuthManager, SESSION_COOKIE_NAME
 from .config import Settings, get_settings
-from .db import Database
+from .db import Database, SETTING_DEFAULT_AGENT
 from .desktop import DesktopDriver, DesktopTakeoverManager, create_desktop_driver
 from .desktop.routes import create_desktop_router
 from .dream import DreamConsolidator
@@ -26,6 +26,8 @@ from .router import DecisionRouter, FastPathService
 from .search import WebSearchService
 from .schemas import (
     AdapterInfoResponse,
+    AppSettingsResponse,
+    AppSettingsUpdateRequest,
     AuthLoginRequest,
     AuthStatusResponse,
     BatchMessageTopicReassignRequest,
@@ -74,7 +76,13 @@ def _build_quoted_prompt_content(
     quoted_msg: dict[str, Any],
 ) -> str:
     role = quoted_msg.get("role")
-    sender = "用户自己" if role == "user" else ("Kiki" if role == "assistant" else "系统")
+    if role == "user":
+        sender = "用户自己"
+    elif role == "assistant":
+        engine_tag = KikiLLMClient._format_message_engine_tag(quoted_msg)
+        sender = f"Kiki{engine_tag}" if engine_tag else "Kiki"
+    else:
+        sender = "系统"
     raw = str(quoted_msg.get("content") or "").strip()
     excerpt = raw[:1200] + "…（内容已截断）" if len(raw) > 1200 else raw
     quoted_lines = "\n".join(f"> {line}" for line in excerpt.splitlines()) or "> （空消息）"
@@ -569,6 +577,42 @@ def create_app(
     async def list_adapters() -> list[AdapterInfoResponse]:
         return [AdapterInfoResponse.model_validate(info.to_dict()) for info in registry.list_infos()]
 
+    def _get_persisted_default_agent() -> str:
+        raw = (database.get_setting(SETTING_DEFAULT_AGENT, "auto") or "auto").strip()
+        if not raw or raw.lower() == "auto":
+            return "auto"
+        canonical = registry.try_resolve_type(raw)
+        return canonical or "auto"
+
+    @app.get("/api/settings", response_model=AppSettingsResponse)
+    async def get_app_settings() -> AppSettingsResponse:
+        return AppSettingsResponse(
+            default_agent=_get_persisted_default_agent(),
+            fallback_agent=registry.try_resolve_type(cfg.default_heavy_agent) or "internal_agent",
+        )
+
+    @app.patch("/api/settings", response_model=AppSettingsResponse)
+    async def update_app_settings(req: AppSettingsUpdateRequest) -> AppSettingsResponse:
+        if req.default_agent is not None:
+            raw = req.default_agent.strip()
+            if not raw or raw.lower() == "auto":
+                canonical_default = "auto"
+            else:
+                canonical_default = registry.try_resolve_type(raw)
+                if not canonical_default:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Unknown agent_type: {req.default_agent}",
+                    )
+            database.set_setting(SETTING_DEFAULT_AGENT, canonical_default)
+
+        settings_payload = AppSettingsResponse(
+            default_agent=_get_persisted_default_agent(),
+            fallback_agent=registry.try_resolve_type(cfg.default_heavy_agent) or "internal_agent",
+        )
+        bus.publish("settings_updated", {"settings": settings_payload.model_dump()})
+        return settings_payload
+
     @app.get("/api/search/status")
     async def get_search_status() -> dict[str, Any]:
         return search_service.status()
@@ -854,13 +898,27 @@ def create_app(
             }
             effective_content = _build_quoted_prompt_content(req.content, quoted_msg)
 
+        raw_req_agent = (req.agent_type or "").strip()
+        explicit_auto = raw_req_agent.lower() == "auto"
+        requested_agent = None if (not raw_req_agent or explicit_auto) else raw_req_agent
+        requested_canonical_agent = (
+            registry.try_resolve_type(requested_agent) if requested_agent else None
+        )
+        persisted_default = _get_persisted_default_agent()
+        effective_default_agent = (
+            None
+            if (explicit_auto or requested_agent or persisted_default == "auto")
+            else persisted_default
+        )
+
         try:
             decision, topic, created, reassigned_messages = await decision_router.route(
                 content=effective_content,
                 focus_topic_id=req.focus_topic_id,
                 quoted_topic_id=quoted_topic_id,
                 force_path=req.force_path,
-                force_agent_type=req.agent_type,
+                force_agent_type=requested_agent,
+                default_agent_type=effective_default_agent,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -904,14 +962,6 @@ def create_app(
                 user_message_id=user_msg["id"],
             )
         elif decision.path == "heavy" or decision.run_action == "steer":
-            raw_req_agent = (req.agent_type or "").strip()
-            requested_agent = (
-                None if (not raw_req_agent or raw_req_agent.lower() == "auto") else raw_req_agent
-            )
-            requested_canonical_agent = (
-                registry.try_resolve_type(requested_agent) if requested_agent else None
-            )
-
             # Guardrail: if target topic already has an active run (or router explicitly chose steer),
             # steer/resume that active run instead of spawning a duplicate concurrent run.
             # Exception: if the user explicitly switched to a different agent_type, respect the switch.
@@ -961,12 +1011,16 @@ def create_app(
                     )
                 if session_run is not None:
                     steered_run_id = active_run["id"]
+                    steered_agent_type = active_run.get("agent_type")
+                    steer_meta: dict[str, Any] = {
+                        "steered_run_id": steered_run_id,
+                        "run_action": "steer",
+                    }
+                    if steered_agent_type:
+                        steer_meta["agent_type"] = steered_agent_type
                     updated_user = database.update_message(
                         user_msg["id"],
-                        metadata={
-                            "steered_run_id": steered_run_id,
-                            "run_action": "steer",
-                        },
+                        metadata=steer_meta,
                     )
                     if updated_user:
                         user_msg = _enrich_message(updated_user, bus)
@@ -976,15 +1030,18 @@ def create_app(
                         user_content=effective_content,
                         user_message_id=user_msg["id"],
                         run_id=steered_run_id,
+                        agent_type=steered_agent_type,
                         ack_kind="hitl_resume" if was_waiting_input else "steer",
                         run_context=ack_run_context,
                     )
 
             if steered_run_id is None:
+                routed_agent = registry.try_resolve_type(decision.agent_type)
                 inherited_topic_agent: Optional[str] = None
                 if (
                     not requested_agent
-                    and not registry.try_resolve_type(decision.agent_type)
+                    and not routed_agent
+                    and not effective_default_agent
                     and decision.topic_action == "reuse"
                 ):
                     latest_topic_run = database.get_latest_topic_run(topic["id"])
@@ -1001,7 +1058,8 @@ def create_app(
                             pass
                 resolved_agent_type = (
                     requested_agent
-                    or registry.try_resolve_type(decision.agent_type)
+                    or routed_agent
+                    or effective_default_agent
                     or inherited_topic_agent
                     or cfg.default_heavy_agent
                     or "internal_agent"
@@ -1030,6 +1088,7 @@ def create_app(
                     user_content=effective_content,
                     user_message_id=user_msg["id"],
                     run_id=session_run["id"],
+                    agent_type=session_run.get("agent_type"),
                     ack_kind="new_run",
                 )
         else:

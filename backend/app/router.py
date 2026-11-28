@@ -70,6 +70,7 @@ class DecisionRouter:
         recent_messages: list[dict[str, Any]],
         *,
         forced_agent_type: Optional[str] = None,
+        default_agent_type: Optional[str] = None,
         active_runs: Optional[list[dict[str, Any]]] = None,
     ) -> RouteDecision:
         sig = inspect.signature(self.llm.route_message)
@@ -83,6 +84,8 @@ class DecisionRouter:
             kwargs["available_adapters"] = self._available_adapters_payload()
         if has_varkw or "forced_agent_type" in sig.parameters:
             kwargs["forced_agent_type"] = forced_agent_type
+        if has_varkw or "default_agent_type" in sig.parameters:
+            kwargs["default_agent_type"] = default_agent_type
         if has_varkw or "active_runs" in sig.parameters:
             kwargs["active_runs"] = active_runs or []
         return await self.llm.route_message(content, active_topics, **kwargs)
@@ -175,6 +178,7 @@ class DecisionRouter:
         quoted_topic_id: Optional[str] = None,
         force_path: Optional[Literal["fast", "heavy"]] = None,
         force_agent_type: Optional[str] = None,
+        default_agent_type: Optional[str] = None,
     ) -> tuple[RouteDecision, dict[str, Any], bool, list[dict[str, Any]]]:
         """Return (RouteDecision, resolved_topic_dict, topic_created, reassigned_messages)."""
         self._active_routes += 1
@@ -185,6 +189,13 @@ class DecisionRouter:
             if self.adapter_registry is not None
             else (force_agent_type.strip() if force_agent_type else None)
         )
+        preferred_default_agent = (
+            self.adapter_registry.try_resolve_type(default_agent_type)
+            if self.adapter_registry is not None
+            else (default_agent_type.strip() if default_agent_type else None)
+        )
+        if preferred_default_agent and preferred_default_agent.lower() == "auto":
+            preferred_default_agent = None
         try:
             # 1. Quoted message or Topic Focus Mode locks topic assignment,
             # while still classifying path when force_path is auto (None).
@@ -230,6 +241,7 @@ class DecisionRouter:
                     [topic],
                     topic_recent_messages,
                     forced_agent_type=explicit_agent,
+                    default_agent_type=preferred_default_agent,
                     active_runs=topic_active_runs,
                 )
                 resolved_agent = explicit_agent or (
@@ -269,6 +281,7 @@ class DecisionRouter:
                 active_topics,
                 recent_messages,
                 forced_agent_type=explicit_agent,
+                default_agent_type=preferred_default_agent,
                 active_runs=active_runs,
             )
 
@@ -486,10 +499,17 @@ class FastPathService:
             self._active_message_ids.discard(message_id)
             fallback_empty = "（回复已中断）" if cancelled else "喵？我刚刚没听清，能再说一遍吗？"
             final_text = "".join(chunks).strip() or fallback_empty
+            complete_meta: dict[str, Any] = {"streaming": False}
+            used_model = getattr(self.llm, "last_used_model", None)
+            used_provider = getattr(self.llm, "last_used_provider", None)
+            if isinstance(used_model, str) and used_model.strip():
+                complete_meta["model_used"] = used_model.strip()
+            if isinstance(used_provider, str) and used_provider.strip():
+                complete_meta["provider_used"] = used_provider.strip()
             completed = self.db.update_message(
                 message_id,
                 content=final_text,
-                metadata={"streaming": False},
+                metadata=complete_meta,
             )
             if completed:
                 self.event_bus.publish("message_completed", {"message": completed})
@@ -506,6 +526,7 @@ class FastPathService:
         user_message_id: str,
         *,
         run_id: str,
+        agent_type: Optional[str] = None,
         ack_kind: Literal["new_run", "steer", "hitl_resume"] = "new_run",
         run_context: Optional[str] = None,
     ) -> dict[str, Any]:
@@ -516,18 +537,22 @@ class FastPathService:
         )
         history = [m for m in history if m.get("id") != user_message_id]
 
+        ack_metadata: dict[str, Any] = {
+            "streaming": True,
+            "reply_to": user_message_id,
+            "path": "heavy",
+            "source": "heavy_ack",
+            "ack_kind": ack_kind,
+            "ack_run_id": run_id,
+        }
+        if agent_type:
+            ack_metadata["agent_type"] = agent_type
+
         placeholder = self.db.create_message(
             topic_id=topic_id,
             role="assistant",
             content="",
-            metadata={
-                "streaming": True,
-                "reply_to": user_message_id,
-                "path": "heavy",
-                "source": "heavy_ack",
-                "ack_kind": ack_kind,
-                "ack_run_id": run_id,
-            },
+            metadata=ack_metadata,
         )
         self._active_message_ids.add(placeholder["id"])
         self.event_bus.publish("message_created", {"message": placeholder})

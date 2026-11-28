@@ -14,6 +14,7 @@ from typing import Any, Iterator, Optional
 GENERAL_TOPIC_ID = "topic-general"
 GENERAL_TOPIC_TITLE = "日常闲聊"
 MEMORY_CATEGORIES = ("profile", "preference", "project", "lesson")
+SETTING_DEFAULT_AGENT = "default_agent"
 
 SCHEMA_SQL = """
 -- 1. 话题表 (Topics)
@@ -104,6 +105,13 @@ CREATE TABLE IF NOT EXISTS memories (
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY(source_topic_id) REFERENCES topics(id) ON DELETE SET NULL
+);
+
+-- 8. 应用偏好设置表 (AppSettings)
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_topic_id ON messages(topic_id);
@@ -1912,3 +1920,46 @@ class Database:
                     (json.dumps(meta, ensure_ascii=False), row["id"]),
                 )
             conn.commit()
+
+    # ------------------------------------------------------------------
+    # App Settings (Key-Value Preferences)
+    # ------------------------------------------------------------------
+    def get_setting(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        cleaned_key = (key or "").strip()
+        if not cleaned_key:
+            return default
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM app_settings WHERE key = ?",
+                (cleaned_key,),
+            ).fetchone()
+            if row is None:
+                return default
+            return str(row["value"])
+
+    def set_setting(self, key: str, value: str) -> None:
+        cleaned_key = (key or "").strip()
+        if not cleaned_key:
+            raise ValueError("Setting key cannot be empty")
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (cleaned_key, str(value), now),
+            )
+            conn.commit()
+
+    def delete_setting(self, key: str) -> bool:
+        cleaned_key = (key or "").strip()
+        if not cleaned_key:
+            return False
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM app_settings WHERE key = ?", (cleaned_key,))
+            conn.commit()
+            return cur.rowcount > 0

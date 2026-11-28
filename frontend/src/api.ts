@@ -1,5 +1,6 @@
 import type {
   AdapterInfo,
+  AppSettings,
   Artifact,
   AuthStatusResponse,
   BatchReassignTopicPayload,
@@ -162,6 +163,19 @@ export async function deleteWorkspaceMount(mountId: string): Promise<void> {
 
 export async function fetchAdapters(): Promise<AdapterInfo[]> {
   return requestJson<AdapterInfo[]>('/adapters');
+}
+
+export async function fetchAppSettings(): Promise<AppSettings> {
+  return requestJson<AppSettings>('/settings', { cache: 'no-store' });
+}
+
+export async function updateAppSettings(payload: {
+  default_agent?: string;
+}): Promise<AppSettings> {
+  return requestJson<AppSettings>('/settings', {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function fetchTopics(): Promise<Topic[]> {
@@ -340,6 +354,7 @@ export interface SseEventHandlers {
     session?: DesktopSession | null;
     ended_session_id?: string | null;
   }) => void;
+  onSettingsUpdated?: (payload: { settings: AppSettings }) => void;
 }
 
 export function connectEventStream(handlers: SseEventHandlers): () => void {
@@ -431,6 +446,9 @@ export function connectEventStream(handlers: SseEventHandlers): () => void {
     );
     eventSource.addEventListener('desktop_session_updated', (e) =>
       parseAndDispatch(e as MessageEvent, handlers.onDesktopSessionUpdated)
+    );
+    eventSource.addEventListener('settings_updated', (e) =>
+      parseAndDispatch(e as MessageEvent, handlers.onSettingsUpdated)
     );
   };
 

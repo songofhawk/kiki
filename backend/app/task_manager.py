@@ -226,8 +226,11 @@ class TaskManager:
             current_step=f"任务已入队（{adapter.display_name}），Kiki 准备出发...",
         )
         run_id = run["id"]
-        # Link run_id back onto trigger message metadata
-        self.db.update_message(trigger_message_id, metadata={"session_run_id": run_id})
+        # Link run_id and agent_type back onto trigger message metadata
+        self.db.update_message(
+            trigger_message_id,
+            metadata={"session_run_id": run_id, "agent_type": canonical_type},
+        )
 
         self._run_states[run_id] = "queued"
         self._run_adapters[run_id] = canonical_type

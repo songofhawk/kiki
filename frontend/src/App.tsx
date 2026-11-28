@@ -9,6 +9,8 @@ import {
   Lock,
   Menu,
   Monitor,
+  Pin,
+  RotateCcw,
   Send,
   Sparkles,
   X,
@@ -21,6 +23,7 @@ import {
   createTopic,
   fetchActiveRuns,
   fetchAdapters,
+  fetchAppSettings,
   fetchAuthMe,
   fetchHealth,
   fetchMessagesPage,
@@ -31,6 +34,7 @@ import {
   resumeRun,
   retryRun,
   sendChat,
+  updateAppSettings,
   updateTopic,
 } from './api';
 import type {
@@ -360,7 +364,14 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
 }) => {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [adapters, setAdapters] = useState<AdapterInfo[]>([]);
+  const [defaultAgentType, setDefaultAgentType] = useState<string>('auto');
+  const defaultAgentTypeRef = useRef<string>('auto');
+  defaultAgentTypeRef.current = defaultAgentType;
   const [selectedAgentType, setSelectedAgentType] = useState<string>('auto');
+  const [savingDefaultAgent, setSavingDefaultAgent] = useState<boolean>(false);
+  const [defaultAgentSavedFlash, setDefaultAgentSavedFlash] = useState<boolean>(false);
+  const defaultAgentInitializedRef = useRef<boolean>(false);
+  const defaultSavedTimerRef = useRef<number | null>(null);
   const [forceNewRun, setForceNewRun] = useState<boolean>(false);
   const [topics, setTopics] = useState<Topic[]>([]);
   const [streamsByKey, setStreamsByKey] = useState<Record<string, StreamPageState>>({
@@ -655,16 +666,24 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
   const loadInitialData = useCallback(async () => {
     loadingInitialKeysRef.current.add(ALL_STREAM_KEY);
     try {
-      const [healthRes, adaptersRes, topicsRes, activeRunsRes, messagesPage] =
+      const [healthRes, adaptersRes, settingsRes, topicsRes, activeRunsRes, messagesPage] =
         await Promise.all([
           fetchHealth().catch(() => null),
           fetchAdapters().catch(() => []),
+          fetchAppSettings().catch(() => null),
           fetchTopics(),
           fetchActiveRuns().catch(() => []),
           fetchMessagesPage({ limit: MESSAGE_PAGE_SIZE }),
         ]);
       if (healthRes) setHealth(healthRes);
       if (adaptersRes.length > 0) setAdapters(adaptersRes);
+      if (settingsRes?.default_agent) {
+        setDefaultAgentType(settingsRes.default_agent);
+        if (!defaultAgentInitializedRef.current) {
+          defaultAgentInitializedRef.current = true;
+          setSelectedAgentType(settingsRes.default_agent);
+        }
+      }
       setTopics(topicsRes);
 
       setStreamsByKey((prev) => {
@@ -1030,6 +1049,14 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
       onDesktopSessionUpdated: (payload) => {
         setDesktopSessionActive(Boolean(payload.active));
       },
+      onSettingsUpdated: ({ settings }) => {
+        if (!settings?.default_agent) return;
+        const prevDefault = defaultAgentTypeRef.current;
+        setDefaultAgentType(settings.default_agent);
+        setSelectedAgentType((current) =>
+          current === prevDefault ? settings.default_agent : current
+        );
+      },
     });
 
     return disconnect;
@@ -1271,6 +1298,42 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
     }
   }, []);
 
+  useEffect(() => {
+    return () => {
+      if (defaultSavedTimerRef.current !== null) {
+        window.clearTimeout(defaultSavedTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleSaveDefaultAgent = useCallback(
+    async (agentType: string) => {
+      if (savingDefaultAgent) return;
+      setSavingDefaultAgent(true);
+      setErrorBanner(null);
+      try {
+        const updated = await updateAppSettings({ default_agent: agentType });
+        setDefaultAgentType(updated.default_agent);
+        setSelectedAgentType(updated.default_agent);
+        setDefaultAgentSavedFlash(true);
+        if (defaultSavedTimerRef.current !== null) {
+          window.clearTimeout(defaultSavedTimerRef.current);
+        }
+        defaultSavedTimerRef.current = window.setTimeout(() => {
+          setDefaultAgentSavedFlash(false);
+          defaultSavedTimerRef.current = null;
+        }, 2000);
+      } catch (err) {
+        setErrorBanner(
+          err instanceof Error ? err.message : '保存默认执行引擎失败'
+        );
+      } finally {
+        setSavingDefaultAgent(false);
+      }
+    },
+    [savingDefaultAgent]
+  );
+
   const handleSend = useCallback(
     async (overrideText?: string) => {
       const content = (overrideText ?? inputText).trim();
@@ -1370,7 +1433,7 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
           quoted_message_id: currentQuotedMessage?.id ?? null,
           force_path: currentPathOption === 'auto' ? null : currentPathOption,
           force_new_run: currentForceNewRun || undefined,
-          agent_type: currentAgentType === 'auto' ? null : currentAgentType,
+          agent_type: currentAgentType === defaultAgentType ? null : currentAgentType,
         });
 
         if (res.topic) {
@@ -1472,6 +1535,7 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
       quotedMessage,
       pathOption,
       selectedAgentType,
+      defaultAgentType,
       forceNewRun,
       topicsById,
       markRecentlyRoutedMessage,
@@ -1876,8 +1940,8 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
               }
               title={
                 showAllTopicTags
-                  ? '关闭后日常隐藏话题标签，新分类消息会在 Kiki 回复前临时显示'
-                  : '开启后始终显示每条消息的话题标签'
+                  ? '关闭后日常隐藏话题与引擎标签，鼠标悬停消息时显示'
+                  : '开启后始终显示每条消息的话题与执行引擎标签'
               }
               className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors ${
                 showAllTopicTags
@@ -1885,7 +1949,7 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
                   : 'bg-white hover:bg-[#F3EFE9] text-[#5A534C] border-[#E5DED4]'
               }`}
             >
-              <span className="hidden sm:inline">显示话题标签</span>
+              <span className="hidden sm:inline">显示全部标签</span>
               <span
                 className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
                   showAllTopicTags ? 'bg-[#5B7A95]' : 'bg-[#D6CFC5]'
@@ -1953,6 +2017,7 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
           messages={visibleMessages}
           topicsById={topicsById}
           allTopics={topics}
+          adapters={adapters}
           runsById={runsById}
           focusTopicId={focusTopicId}
           showAllTopicTags={showAllTopicTags}
@@ -2105,28 +2170,78 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
               <>
             {/* Subtle Path Toggle Row */}
             <div className="flex items-center justify-between gap-2 mb-1.5 px-1 flex-wrap">
-              <div className="flex items-center gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5 flex-wrap">
                 {adapters.length > 0 && (
-                  <select
-                    aria-label="选择重型任务执行器"
-                    value={selectedAgentType}
-                    onChange={(e) => setSelectedAgentType(e.target.value)}
-                    title={
-                      selectedAgentType === 'auto'
-                        ? '由 Kiki 自动识别并选择最合适的执行引擎'
-                        : adapters.find((a) => a.id === selectedAgentType)?.install_hint ??
-                          '选择重型任务 Adapter'
-                    }
-                    className="h-7 px-2 rounded-xl text-[11px] font-medium bg-white text-[#4E4740] border border-[#E5DED4] focus:outline-none focus:border-[#5B7A95] cursor-pointer"
-                  >
-                    <option value="auto">✦ 自动选择引擎</option>
-                    {adapters.map((adapter) => (
-                      <option key={adapter.id} value={adapter.id}>
-                        {adapter.available ? '● ' : '○ '}
-                        {adapter.name}
+                  <>
+                    <select
+                      aria-label="选择重型任务执行器"
+                      value={selectedAgentType}
+                      onChange={(e) => {
+                        setSelectedAgentType(e.target.value);
+                        setDefaultAgentSavedFlash(false);
+                      }}
+                      title={
+                        selectedAgentType === 'auto'
+                          ? '由 Kiki 自动识别并选择最合适的执行引擎'
+                          : adapters.find((a) => a.id === selectedAgentType)?.install_hint ??
+                            '选择重型任务 Adapter'
+                      }
+                      className="h-7 px-2 rounded-xl text-[11px] font-medium bg-white text-[#4E4740] border border-[#E5DED4] focus:outline-none focus:border-[#5B7A95] cursor-pointer"
+                    >
+                      <option value="auto">
+                        ✦ 自动选择引擎{defaultAgentType === 'auto' ? '（默认）' : ''}
                       </option>
-                    ))}
-                  </select>
+                      {adapters.map((adapter) => (
+                        <option key={adapter.id} value={adapter.id}>
+                          {adapter.available ? '● ' : '○ '}
+                          {adapter.name}
+                          {defaultAgentType === adapter.id ? '（默认）' : ''}
+                        </option>
+                      ))}
+                    </select>
+
+                    {selectedAgentType !== defaultAgentType ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={savingDefaultAgent}
+                          onClick={() => void handleSaveDefaultAgent(selectedAgentType)}
+                          title="将当前选中的引擎保存为持久化默认引擎"
+                          className="h-7 inline-flex items-center gap-1 px-2 rounded-xl text-[11px] font-medium bg-[#EAF0F5] hover:bg-[#DCE7F0] text-[#3B5972] border border-[#CFE0EC] transition-colors disabled:opacity-50"
+                        >
+                          <Pin className="w-3 h-3" />
+                          <span>{savingDefaultAgent ? '保存中…' : '设为默认'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedAgentType(defaultAgentType)}
+                          title={`当前为临时单次切换；点击恢复默认（${
+                            defaultAgentType === 'auto'
+                              ? '自动选择引擎'
+                              : adapters.find((a) => a.id === defaultAgentType)?.name ??
+                                defaultAgentType
+                          }）`}
+                          className="h-7 inline-flex items-center gap-1 px-1.5 rounded-xl text-[11px] text-[#7A7269] hover:text-[#262422] hover:bg-[#EFEAE2] transition-colors"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span className="hidden sm:inline">恢复默认</span>
+                        </button>
+                      </>
+                    ) : defaultAgentSavedFlash ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        <Check className="w-3 h-3" />
+                        <span>已设为默认</span>
+                      </span>
+                    ) : defaultAgentType !== 'auto' ? (
+                      <span
+                        title="当前引擎为已保存的持久化默认引擎；你仍可在对话中口头指定其他引擎，或在下拉框临时切换"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] text-[#6F6860] bg-[#F3EFE9] border border-[#E5DED4]"
+                      >
+                        <Pin className="w-2.5 h-2.5 text-[#5B7A95]" />
+                        <span>默认</span>
+                      </span>
+                    ) : null}
+                  </>
                 )}
               </div>
 

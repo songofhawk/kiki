@@ -13,6 +13,7 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import type {
+  AdapterInfo,
   Message,
   QuotedMessageSnapshot,
   ReassignTopicPayload,
@@ -23,6 +24,7 @@ import type {
 import KikiAvatar from './KikiAvatar';
 import UserAvatar, { useUserProfile } from './UserAvatar';
 import TopicBadge from './TopicBadge';
+import AgentBadge from './AgentBadge';
 import RunStatusCard from './RunStatusCard';
 import {
   getArtifactUrl,
@@ -34,6 +36,7 @@ export interface UnifiedMessageListProps {
   messages: Message[];
   topicsById: Record<string, Topic>;
   allTopics: Topic[];
+  adapters?: AdapterInfo[];
   runsById: Record<string, SessionRun>;
   focusTopicId: string | null;
   showAllTopicTags?: boolean;
@@ -257,6 +260,7 @@ export const UnifiedMessageList: React.FC<UnifiedMessageListProps> = ({
   messages,
   topicsById,
   allTopics,
+  adapters = [],
   runsById,
   focusTopicId,
   showAllTopicTags = false,
@@ -300,6 +304,14 @@ export const UnifiedMessageList: React.FC<UnifiedMessageListProps> = ({
     }
     return map;
   }, [messages]);
+
+  const adaptersById = useMemo(() => {
+    const map: Record<string, AdapterInfo> = {};
+    for (const adapter of adapters) {
+      map[adapter.id] = adapter;
+    }
+    return map;
+  }, [adapters]);
 
   const clearLongPressTimer = useCallback(() => {
     if (longPressTimerRef.current !== null) {
@@ -618,6 +630,14 @@ export const UnifiedMessageList: React.FC<UnifiedMessageListProps> = ({
           const candidateRun = runId
             ? runsById[runId] ?? msg.session_run ?? null
             : msg.session_run ?? null;
+          const steeredRun =
+            typeof msg.metadata?.steered_run_id === 'string' && msg.metadata.steered_run_id
+              ? runsById[msg.metadata.steered_run_id] ?? null
+              : null;
+          const ackRun =
+            typeof msg.metadata?.ack_run_id === 'string' && msg.metadata.ack_run_id
+              ? runsById[msg.metadata.ack_run_id] ?? null
+              : null;
           let sessionRun: SessionRun | null = null;
           if (candidateRun && !renderedRunIds.has(candidateRun.id)) {
             renderedRunIds.add(candidateRun.id);
@@ -866,7 +886,17 @@ export const UnifiedMessageList: React.FC<UnifiedMessageListProps> = ({
                           ? 'opacity-100 scale-100 translate-y-0 kiki-topic-bubble-enter'
                           : 'kiki-topic-bubble-hidden';
                       return (
-                        <div className={`kiki-topic-bubble ${badgeStateClass}`}>
+                        <div
+                          className={`kiki-topic-bubble inline-flex items-center gap-1.5 flex-wrap justify-end ${badgeStateClass}`}
+                        >
+                          <AgentBadge
+                            message={msg}
+                            sessionRun={candidateRun}
+                            steeredRun={steeredRun}
+                            ackRun={ackRun}
+                            adaptersById={adaptersById}
+                            compact
+                          />
                           <TopicBadge
                             topic={topic}
                             messageId={msg.id}
@@ -884,7 +914,24 @@ export const UnifiedMessageList: React.FC<UnifiedMessageListProps> = ({
                         <Loader2 className="w-3 h-3 text-[#5B7A95] animate-spin" />
                         <span>归类路由中...</span>
                       </span>
-                    ) : null}
+                    ) : (
+                      <div
+                        className={`kiki-topic-bubble inline-flex items-center gap-1.5 ${
+                          showAllTopicTags
+                            ? 'opacity-100 scale-100 translate-y-0'
+                            : 'kiki-topic-bubble-hidden'
+                        }`}
+                      >
+                        <AgentBadge
+                          message={msg}
+                          sessionRun={candidateRun}
+                          steeredRun={steeredRun}
+                          ackRun={ackRun}
+                          adaptersById={adaptersById}
+                          compact
+                        />
+                      </div>
+                    )}
                     <span className="text-[11px] text-[#9A9187]">
                       {formatTime(msg.created_at)}
                     </span>
@@ -1023,14 +1070,22 @@ export const UnifiedMessageList: React.FC<UnifiedMessageListProps> = ({
                     )}
                   </div>
 
-                  {topic ? (
-                    <div
-                      className={`kiki-topic-bubble ${
-                        showAllTopicTags
-                          ? 'opacity-100 scale-100 translate-y-0'
-                          : 'kiki-topic-bubble-hidden'
-                      }`}
-                    >
+                  <div
+                    className={`kiki-topic-bubble inline-flex items-center gap-1.5 flex-wrap justify-end ${
+                      showAllTopicTags
+                        ? 'opacity-100 scale-100 translate-y-0'
+                        : 'kiki-topic-bubble-hidden'
+                    }`}
+                  >
+                    <AgentBadge
+                      message={msg}
+                      sessionRun={candidateRun}
+                      steeredRun={steeredRun}
+                      ackRun={ackRun}
+                      adaptersById={adaptersById}
+                      compact
+                    />
+                    {topic ? (
                       <TopicBadge
                         topic={topic}
                         messageId={msg.id}
@@ -1041,8 +1096,8 @@ export const UnifiedMessageList: React.FC<UnifiedMessageListProps> = ({
                         onStartMultiSelect={onStartMultiSelect}
                         compact
                       />
-                    </div>
-                  ) : null}
+                    ) : null}
+                  </div>
                 </div>
 
                 <div className="flex items-end gap-1.5">

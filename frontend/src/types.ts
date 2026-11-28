@@ -157,10 +157,17 @@ export interface MessageMetadata {
   confidence?: number;
   reasoning?: string;
   path?: 'fast' | 'heavy';
+  source?: string | null;
+  agent_type?: string | null;
   reply_to?: string;
   session_run_id?: string;
   steered_run_id?: string;
+  ack_run_id?: string;
+  ack_kind?: string;
   run_action?: string;
+  model_used?: string | null;
+  provider_used?: string | null;
+  thinking_level_used?: 'low' | 'medium' | 'high' | string | null;
   streaming?: boolean;
   quoted_message_id?: string;
   quoted_message?: QuotedMessageSnapshot;
@@ -200,6 +207,11 @@ export interface AdapterInfo {
   supports_streaming: boolean;
   supports_hitl: boolean;
   aliases: string[];
+}
+
+export interface AppSettings {
+  default_agent: string;
+  fallback_agent: string;
 }
 
 export interface ChatRequest {
