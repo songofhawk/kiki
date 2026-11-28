@@ -969,7 +969,9 @@ export const UnifiedMessageList: React.FC<UnifiedMessageListProps> = ({
           // Completed messages stay completely static (`animated={false}`);
           // Only the actively streaming message animates (`thinking`).
           const isActivelyStreaming = Boolean(msgIsStreaming && msg.id === latestStreamingMsgId);
-          const isInterimHeavyMsg = msg.metadata?.source === 'heavy_agent_interim';
+          const isInterimHeavyMsg =
+            msg.metadata?.source === 'heavy_agent_interim' ||
+            msg.metadata?.source === 'heavy_ack';
           const inlineImageArtifacts =
             !isInterimHeavyMsg && candidateRun?.artifacts?.length
               ? candidateRun.artifacts.filter((art) =>

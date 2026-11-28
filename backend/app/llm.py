@@ -173,6 +173,25 @@ KIKI_FAILURE_EXPLAIN_SYSTEM_PROMPT = """你是 Kiki，一只聪明、温暖的�
 4. 控制在 2~3 句话、160 字以内，语气自然亲切，不要提及 Heavy-Path / Fast-Path 等内部架构词。
 """
 
+KIKI_HEAVY_ACK_SYSTEM_PROMPT = """你是 Kiki，一只聪明、温暖、自然口语化的手绘风蓝灰虎斑小猫个人智能体。
+当前所处话题：{topic_title}
+当前场景：{scenario_instruction}
+回复要求：
+1. 针对主人刚刚说的这句话给出**快速、有温度、贴合具体内容**的简短回应（1~2 句话，控制在 60 字以内）。
+2. 明确体现你听懂了主人的具体要求、补充或纠正，并告知正在后台处理或已同步继续推进，完成后会再汇报。
+3. 优先使用与用户相同的语言（默认中文），不要过度卖萌或啰嗦。
+4. 严禁提及内部系统术语（如 Heavy-Path / Fast-Path / SessionRun / internal_agent / steer / HITL 等）。
+5. 不要尝试直接替代后台任务输出长篇最终答案，也不要假装任务已经完成。
+"""
+
+
+def default_heavy_ack_text(ack_kind: str) -> str:
+    if ack_kind == "hitl_resume":
+        return "收到你的说明啦，我这就按你的意思继续推进，完成后马上告诉你~"
+    if ack_kind == "steer":
+        return "收到啦，已经把你的补充同步给进行中的任务了，继续处理中~"
+    return "收到！我这就开始帮你处理，完成后马上告诉你~"
+
 
 def parse_retry_after_seconds(err_text: str) -> Optional[float]:
     """Extract an explicit retry delay in seconds from upstream API error text."""
@@ -978,7 +997,7 @@ class KikiLLMClient:
         lines: list[str] = []
         for msg in messages:
             meta = msg.get("metadata")
-            if isinstance(meta, dict) and meta.get("source") == "heavy_agent_interim":
+            if isinstance(meta, dict) and meta.get("source") in ("heavy_agent_interim", "heavy_ack"):
                 continue
             role_label = "用户" if msg.get("role") == "user" else "Kiki"
             topic_title = msg.get("topic_title")
@@ -1101,7 +1120,7 @@ class KikiLLMClient:
             if not tid or tid == "topic-general":
                 continue
             meta = msg.get("metadata")
-            if isinstance(meta, dict) and meta.get("source") == "heavy_agent_interim":
+            if isinstance(meta, dict) and meta.get("source") in ("heavy_agent_interim", "heavy_ack"):
                 continue
             text = " ".join(str(msg.get("content") or "").split())
             if not text or text.startswith("::browser-complete{"):
@@ -1577,6 +1596,139 @@ class KikiLLMClient:
             return ""
         return "【关于主人的长期记忆（请自然遵循，无需刻意复述）】\n" + "\n".join(lines)
 
+    async def _stream_text_with_failover(
+        self,
+        *,
+        system_instruction: str,
+        prompt_input: str,
+        thinking_level: str = "low",
+        max_tokens: int = 4096,
+        label: str = "Fast-Path",
+        fallback_text: Optional[str] = None,
+    ) -> AsyncIterator[str]:
+        last_exc: Optional[Exception] = None
+        for model_name in self._candidate_models():
+            yielded_any = False
+            try:
+                client = self._get_client()
+                stream = await client.aio.interactions.create(
+                    model=model_name,
+                    input=prompt_input,
+                    system_instruction=system_instruction,
+                    generation_config={"thinking_level": thinking_level},
+                    stream=True,
+                    store=False,
+                )
+                async for event in stream:
+                    ev_type = getattr(event, "event_type", None)
+                    if ev_type == "error":
+                        err_obj = getattr(event, "error", None)
+                        raise RuntimeError(f"Stream ErrorEvent: {err_obj}")
+                    if ev_type == "step.delta":
+                        delta = getattr(event, "delta", None)
+                        if delta is not None and getattr(delta, "type", None) == "text":
+                            text_chunk = getattr(delta, "text", None)
+                            if text_chunk:
+                                yielded_any = True
+                                yield text_chunk
+                if yielded_any:
+                    self.last_used_provider = "gemini"
+                    self.last_used_model = model_name
+                    return
+            except Exception as exc:
+                last_exc = exc
+                self._mark_model_cooldown(model_name, exc)
+                logger.warning("%s streaming (%s) failed: %s", label, model_name, exc)
+                if yielded_any:
+                    return
+
+        if self.settings.zhipu_configured and time.monotonic() >= self._zhipu_cooldown_until:
+            yielded_any = False
+            try:
+                logger.info(
+                    "%s streaming falling back to Zhipu (%s)",
+                    label,
+                    self.zhipu_model,
+                )
+                payload = {
+                    "model": self.zhipu_model,
+                    "messages": [
+                        {"role": "system", "content": system_instruction},
+                        {"role": "user", "content": prompt_input},
+                    ],
+                    "stream": True,
+                    "max_tokens": max_tokens,
+                }
+                async for text_chunk in self._zhipu_stream_chat(payload):
+                    yielded_any = True
+                    yield text_chunk
+                if yielded_any:
+                    self.last_used_provider = "zhipu"
+                    self.last_used_model = self.zhipu_model
+                    return
+            except Exception as exc:
+                last_exc = exc
+                self._zhipu_cooldown_until = time.monotonic() + min(self._cooldown_seconds, 60.0)
+                logger.warning(
+                    "%s streaming (zhipu:%s) fallback failed: %s",
+                    label,
+                    self.zhipu_model,
+                    exc,
+                )
+                if yielded_any:
+                    return
+
+        if self.settings.deepseek_configured:
+            yielded_any = False
+            try:
+                logger.info(
+                    "%s streaming falling back to paid DeepSeek (%s)",
+                    label,
+                    self.deepseek_model,
+                )
+                payload = {
+                    "model": self.deepseek_model,
+                    "messages": [
+                        {"role": "system", "content": system_instruction},
+                        {"role": "user", "content": prompt_input},
+                    ],
+                    "stream": True,
+                    "max_tokens": max_tokens,
+                }
+                async for text_chunk in self._deepseek_stream_chat(payload):
+                    yielded_any = True
+                    yield text_chunk
+                if yielded_any:
+                    self.last_used_provider = "deepseek"
+                    self.last_used_model = self.deepseek_model
+                    return
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(
+                    "%s streaming (deepseek:%s) fallback failed: %s",
+                    label,
+                    self.deepseek_model,
+                    exc,
+                )
+                if yielded_any:
+                    return
+
+        if fallback_text is not None:
+            yield fallback_text
+            return
+
+        err_str = str(last_exc) if last_exc else ""
+        if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+            yield "喵呜～API 刚刚触发了速率限制（429），稍等几秒再喊我吧！"
+        elif "503" in err_str or "SERVICE_UNAVAILABLE" in err_str or "high demand" in err_str.lower():
+            yield "喵呜～Gemini API 多个备选模型目前都处于高负载（503），稍等几秒再试试吧！"
+        elif not self.settings.any_llm_configured:
+            yield "喵～还没在 `.env` 里配置 `GEMINI_API_KEY` 或 `DEEPSEEK_API_KEY` 呢，配好之后我就能陪你聊啦！"
+        elif last_exc is not None:
+            yield f"喵呜，刚才开小差出错了（{type(last_exc).__name__}），请稍后再试一次。"
+        else:
+            yield "喵？我刚刚走神了一下，能再说一遍吗？"
+
     async def stream_fast_reply(
         self,
         content: str,
@@ -1614,120 +1766,71 @@ class KikiLLMClient:
         else:
             prompt_input = content
 
-        last_exc: Optional[Exception] = None
-        for model_name in self._candidate_models():
-            yielded_any = False
-            try:
-                client = self._get_client()
-                stream = await client.aio.interactions.create(
-                    model=model_name,
-                    input=prompt_input,
-                    system_instruction=system_instruction,
-                    generation_config={"thinking_level": "low"},
-                    stream=True,
-                    store=False,
-                )
-                async for event in stream:
-                    ev_type = getattr(event, "event_type", None)
-                    if ev_type == "error":
-                        err_obj = getattr(event, "error", None)
-                        raise RuntimeError(f"Stream ErrorEvent: {err_obj}")
-                    if ev_type == "step.delta":
-                        delta = getattr(event, "delta", None)
-                        if delta is not None and getattr(delta, "type", None) == "text":
-                            text_chunk = getattr(delta, "text", None)
-                            if text_chunk:
-                                yielded_any = True
-                                yield text_chunk
-                if yielded_any:
-                    self.last_used_provider = "gemini"
-                    self.last_used_model = model_name
-                    return
-            except Exception as exc:
-                last_exc = exc
-                self._mark_model_cooldown(model_name, exc)
-                logger.warning("Fast-Path streaming (%s) failed: %s", model_name, exc)
-                if yielded_any:
-                    return
+        async for chunk in self._stream_text_with_failover(
+            system_instruction=system_instruction,
+            prompt_input=prompt_input,
+            thinking_level="low",
+            max_tokens=4096,
+            label="Fast-Path",
+        ):
+            yield chunk
 
-        if self.settings.zhipu_configured and time.monotonic() >= self._zhipu_cooldown_until:
-            yielded_any = False
-            try:
-                logger.info(
-                    "Fast-Path streaming falling back to Zhipu (%s)",
-                    self.zhipu_model,
-                )
-                payload = {
-                    "model": self.zhipu_model,
-                    "messages": [
-                        {"role": "system", "content": system_instruction},
-                        {"role": "user", "content": prompt_input},
-                    ],
-                    "stream": True,
-                    "max_tokens": 4096,
-                }
-                async for text_chunk in self._zhipu_stream_chat(payload):
-                    yielded_any = True
-                    yield text_chunk
-                if yielded_any:
-                    self.last_used_provider = "zhipu"
-                    self.last_used_model = self.zhipu_model
-                    return
-            except Exception as exc:
-                last_exc = exc
-                self._zhipu_cooldown_until = time.monotonic() + min(self._cooldown_seconds, 60.0)
-                logger.warning(
-                    "Fast-Path streaming (zhipu:%s) fallback failed: %s",
-                    self.zhipu_model,
-                    exc,
-                )
-                if yielded_any:
-                    return
-
-        if self.settings.deepseek_configured:
-            yielded_any = False
-            try:
-                logger.info(
-                    "Fast-Path streaming falling back to paid DeepSeek (%s)",
-                    self.deepseek_model,
-                )
-                payload = {
-                    "model": self.deepseek_model,
-                    "messages": [
-                        {"role": "system", "content": system_instruction},
-                        {"role": "user", "content": prompt_input},
-                    ],
-                    "stream": True,
-                    "max_tokens": 4096,
-                }
-                async for text_chunk in self._deepseek_stream_chat(payload):
-                    yielded_any = True
-                    yield text_chunk
-                if yielded_any:
-                    self.last_used_provider = "deepseek"
-                    self.last_used_model = self.deepseek_model
-                    return
-            except Exception as exc:
-                last_exc = exc
-                logger.warning(
-                    "Fast-Path streaming (deepseek:%s) fallback failed: %s",
-                    self.deepseek_model,
-                    exc,
-                )
-                if yielded_any:
-                    return
-
-        err_str = str(last_exc) if last_exc else ""
-        if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
-            yield "喵呜～API 刚刚触发了速率限制（429），稍等几秒再喊我吧！"
-        elif "503" in err_str or "SERVICE_UNAVAILABLE" in err_str or "high demand" in err_str.lower():
-            yield "喵呜～Gemini API 多个备选模型目前都处于高负载（503），稍等几秒再试试吧！"
-        elif not self.settings.any_llm_configured:
-            yield "喵～还没在 `.env` 里配置 `GEMINI_API_KEY` 或 `DEEPSEEK_API_KEY` 呢，配好之后我就能陪你聊啦！"
-        elif last_exc is not None:
-            yield f"喵呜，刚才开小差出错了（{type(last_exc).__name__}），请稍后再试一次。"
+    async def stream_heavy_ack(
+        self,
+        content: str,
+        history: list[dict[str, Any]],
+        topic_title: str,
+        *,
+        ack_kind: str = "new_run",
+        run_context: Optional[str] = None,
+    ) -> AsyncIterator[str]:
+        if ack_kind == "hitl_resume":
+            scenario_instruction = (
+                "刚才后台任务停下来等待主人确认，主人刚刚发来了回复或说明，系统已经把这段反馈交给任务并恢复执行。"
+                "请简短回应主人：确认听懂了主人的说明/纠正，任务已经继续推进，有结果马上汇报。"
+            )
+        elif ack_kind == "steer":
+            scenario_instruction = (
+                "后台任务正在执行中，主人刚刚发来了一条补充说明或纠偏指令，系统已经同步并入正在进行的任务。"
+                "请简短回应主人：确认收到了主人的具体调整/纠正内容并已同步过去，正在继续处理。"
+            )
         else:
-            yield "喵？我刚刚走神了一下，能再说一遍吗？"
+            scenario_instruction = (
+                "系统已经为主人启动了后台任务，正在马上着手处理。"
+                "请简短回应主人：确认听懂了主人的需求并已经开始处理，完成后会第一时间告诉主人。"
+            )
+
+        system_instruction = KIKI_HEAVY_ACK_SYSTEM_PROMPT.format(
+            topic_title=topic_title,
+            scenario_instruction=scenario_instruction,
+        )
+
+        context_lines: list[str] = []
+        for msg in history[-6:]:
+            role_label = "用户" if msg.get("role") == "user" else "Kiki"
+            content_text = " ".join(str(msg.get("content") or "").split())
+            if len(content_text) > 160:
+                content_text = content_text[:159] + "…"
+            if content_text:
+                context_lines.append(f"{role_label}: {content_text}")
+
+        parts: list[str] = []
+        if context_lines:
+            parts.append("本话题近期对话：\n" + "\n".join(context_lines))
+        if run_context and run_context.strip():
+            parts.append(f"当前后台任务上下文：{run_context.strip()[:240]}")
+        parts.append(f"主人刚刚说：\n{content}")
+        prompt_input = "\n\n".join(parts)
+
+        async for chunk in self._stream_text_with_failover(
+            system_instruction=system_instruction,
+            prompt_input=prompt_input,
+            thinking_level="low",
+            max_tokens=256,
+            label="Heavy-Ack",
+            fallback_text=default_heavy_ack_text(ack_kind),
+        ):
+            yield chunk
 
     async def run_agent_turn(
         self,

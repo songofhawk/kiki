@@ -9,7 +9,7 @@ from typing import Any, Callable, Literal, Optional
 
 from .adapters import AdapterRegistry
 from .db import GENERAL_TOPIC_ID, Database
-from .llm import KikiLLMClient
+from .llm import KikiLLMClient, default_heavy_ack_text
 from .schemas import RouteDecision
 from .sse import EventBus
 
@@ -486,6 +486,128 @@ class FastPathService:
             self._active_message_ids.discard(message_id)
             fallback_empty = "（回复已中断）" if cancelled else "喵？我刚刚没听清，能再说一遍吗？"
             final_text = "".join(chunks).strip() or fallback_empty
+            completed = self.db.update_message(
+                message_id,
+                content=final_text,
+                metadata={"streaming": False},
+            )
+            if completed:
+                self.event_bus.publish("message_completed", {"message": completed})
+            if self._idle_status_provider:
+                next_status = self._idle_status_provider()
+            else:
+                next_status = "thinking" if self.is_busy else "idle"
+            self.event_bus.publish_kiki_status(next_status)  # type: ignore[arg-type]
+
+    def start_heavy_ack(
+        self,
+        topic: dict[str, Any],
+        user_content: str,
+        user_message_id: str,
+        *,
+        run_id: str,
+        ack_kind: Literal["new_run", "steer", "hitl_resume"] = "new_run",
+        run_context: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Create placeholder assistant ack message and stream quick Heavy-Path feedback."""
+        topic_id = topic["id"]
+        history = self.db.get_recent_messages_with_topic(
+            limit=8, topic_id=topic_id, exclude_interim=True
+        )
+        history = [m for m in history if m.get("id") != user_message_id]
+
+        placeholder = self.db.create_message(
+            topic_id=topic_id,
+            role="assistant",
+            content="",
+            metadata={
+                "streaming": True,
+                "reply_to": user_message_id,
+                "path": "heavy",
+                "source": "heavy_ack",
+                "ack_kind": ack_kind,
+                "ack_run_id": run_id,
+            },
+        )
+        self._active_message_ids.add(placeholder["id"])
+        self.event_bus.publish("message_created", {"message": placeholder})
+
+        task = asyncio.create_task(
+            self._stream_heavy_ack_task(
+                message_id=placeholder["id"],
+                topic_id=topic_id,
+                topic_title=topic["title"],
+                user_content=user_content,
+                history=history,
+                ack_kind=ack_kind,
+                run_context=run_context,
+            )
+        )
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return placeholder
+
+    async def _stream_heavy_ack_task(
+        self,
+        message_id: str,
+        topic_id: str,
+        topic_title: str,
+        user_content: str,
+        history: list[dict[str, Any]],
+        ack_kind: Literal["new_run", "steer", "hitl_resume"] = "new_run",
+        run_context: Optional[str] = None,
+    ) -> None:
+        self.event_bus.publish_kiki_status("thinking", reason="Kiki 正在回应...")
+        chunks: list[str] = []
+        fallback_text = default_heavy_ack_text(ack_kind)
+        try:
+            stream_fn = getattr(self.llm, "stream_heavy_ack", None)
+            if callable(stream_fn):
+                async for delta in stream_fn(
+                    content=user_content,
+                    history=history,
+                    topic_title=topic_title,
+                    ack_kind=ack_kind,
+                    run_context=run_context,
+                ):
+                    if not delta:
+                        continue
+                    chunks.append(delta)
+                    self.event_bus.publish(
+                        "message_delta",
+                        {
+                            "message_id": message_id,
+                            "topic_id": topic_id,
+                            "delta": delta,
+                        },
+                    )
+            else:
+                chunks.append(fallback_text)
+                self.event_bus.publish(
+                    "message_delta",
+                    {
+                        "message_id": message_id,
+                        "topic_id": topic_id,
+                        "delta": fallback_text,
+                    },
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Heavy-Ack stream failed, using fallback text: %s", exc)
+            if not chunks:
+                chunks.append(fallback_text)
+                self.event_bus.publish(
+                    "message_delta",
+                    {
+                        "message_id": message_id,
+                        "topic_id": topic_id,
+                        "delta": fallback_text,
+                    },
+                )
+        finally:
+            self._active_message_ids.discard(message_id)
+            final_text = "".join(chunks).strip() or fallback_text
             completed = self.db.update_message(
                 message_id,
                 content=final_text,

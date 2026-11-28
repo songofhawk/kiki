@@ -1402,7 +1402,9 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
             ...res.user_message,
             topic: res.topic ?? res.user_message.topic,
             session_run:
-              !res.assistant_message && !res.steered_run_id && res.session_run
+              !res.steered_run_id &&
+              res.session_run &&
+              res.session_run.trigger_message_id === res.user_message.id
                 ? res.session_run
                 : res.user_message.session_run,
           };
@@ -1414,7 +1416,6 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
           const enrichedAssistant: Message = {
             ...res.assistant_message,
             topic: res.topic ?? res.assistant_message.topic,
-            session_run: res.session_run ?? res.assistant_message.session_run,
           };
           setStreamsByKey((prev) =>
             applyMessageCreatedToStreams(prev, enrichedAssistant)

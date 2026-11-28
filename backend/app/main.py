@@ -936,7 +936,14 @@ def create_app(
                     active_run = None
 
             if active_run is not None and not req.force_new_run:
-                if active_run["status"] == "waiting_input":
+                was_waiting_input = active_run["status"] == "waiting_input"
+                hitl_req = active_run.get("hitl_request") or {}
+                ack_run_context = (
+                    str(hitl_req.get("prompt") or "").strip()
+                    or str(active_run.get("current_step") or "").strip()
+                    or None
+                )
+                if was_waiting_input:
                     try:
                         session_run = task_manager.resume_run(
                             run_id=active_run["id"],
@@ -964,6 +971,14 @@ def create_app(
                     if updated_user:
                         user_msg = _enrich_message(updated_user, bus)
                         bus.publish("message_updated", {"message": user_msg})
+                    assistant_msg = fast_path.start_heavy_ack(
+                        topic=topic,
+                        user_content=effective_content,
+                        user_message_id=user_msg["id"],
+                        run_id=steered_run_id,
+                        ack_kind="hitl_resume" if was_waiting_input else "steer",
+                        run_context=ack_run_context,
+                    )
 
             if steered_run_id is None:
                 inherited_topic_agent: Optional[str] = None
@@ -1010,6 +1025,13 @@ def create_app(
                 refreshed_user_msg = database.get_message(user_msg["id"])
                 if refreshed_user_msg:
                     user_msg = _enrich_message(refreshed_user_msg, bus)
+                assistant_msg = fast_path.start_heavy_ack(
+                    topic=topic,
+                    user_content=effective_content,
+                    user_message_id=user_msg["id"],
+                    run_id=session_run["id"],
+                    ack_kind="new_run",
+                )
         else:
             assistant_msg = fast_path.start_reply(
                 topic=topic,

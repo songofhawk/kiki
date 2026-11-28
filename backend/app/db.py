@@ -1047,7 +1047,7 @@ class Database:
         exclude_interim: bool = False,
     ) -> list[dict[str, Any]]:
         interim_clause = (
-            " AND COALESCE(json_extract(metadata, '$.source'), '') != 'heavy_agent_interim'"
+            " AND COALESCE(json_extract(metadata, '$.source'), '') NOT IN ('heavy_agent_interim', 'heavy_ack')"
             if exclude_interim
             else ""
         )
@@ -1064,7 +1064,7 @@ class Database:
                 ).fetchall()
             else:
                 where_clause = (
-                    "WHERE COALESCE(json_extract(metadata, '$.source'), '') != 'heavy_agent_interim'"
+                    "WHERE COALESCE(json_extract(metadata, '$.source'), '') NOT IN ('heavy_agent_interim', 'heavy_ack')"
                     if exclude_interim
                     else ""
                 )
@@ -1877,7 +1877,7 @@ class Database:
             candidates: list[dict[str, Any]] = []
             for row in rows:
                 meta = _parse_metadata(row["metadata"])
-                if meta.get("streaming") or meta.get("source") == "heavy_agent_interim":
+                if meta.get("streaming") or meta.get("source") in ("heavy_agent_interim", "heavy_ack"):
                     continue
                 if meta.get("memory_extracted_at"):
                     continue

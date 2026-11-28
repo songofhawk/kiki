@@ -398,8 +398,11 @@ async def test_failed_heavy_run_creates_readable_kiki_reply(
 
         msgs = (await client.get(f"/api/messages?topic_id={topic_id}")).json()["messages"]
         assistant_msgs = [m for m in msgs if m["role"] == "assistant"]
-        assert len(assistant_msgs) == 1
-        reply_text = assistant_msgs[0]["content"]
+        ack_msgs = [m for m in assistant_msgs if (m.get("metadata") or {}).get("source") == "heavy_ack"]
+        error_msgs = [m for m in assistant_msgs if (m.get("metadata") or {}).get("source") == "heavy_agent_error"]
+        assert len(ack_msgs) == 1
+        assert len(error_msgs) == 1
+        reply_text = error_msgs[0]["content"]
         assert "OpenAI Codex CLI" in reply_text
         assert "额度" in reply_text
         assert "9:42 PM" in reply_text
@@ -561,8 +564,11 @@ async def test_heavy_path_tools_artifacts_and_toast(tmp_path: Path):
 
         msgs = (await client.get(f"/api/messages?topic_id={topic_id}")).json()["messages"]
         assistant_msgs = [m for m in msgs if m["role"] == "assistant"]
-        assert len(assistant_msgs) == 1
-        assert len(assistant_msgs[0]["content"]) <= 200
+        ack_msgs = [m for m in assistant_msgs if (m.get("metadata") or {}).get("source") == "heavy_ack"]
+        final_msgs = [m for m in assistant_msgs if (m.get("metadata") or {}).get("source") == "heavy_agent"]
+        assert len(ack_msgs) == 1
+        assert len(final_msgs) == 1
+        assert len(final_msgs[0]["content"]) <= 200
 
         # Mark read
         patch_res = await client.patch(f"/api/topics/{topic_id}", json={"unread": False})

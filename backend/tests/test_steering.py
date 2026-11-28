@@ -424,6 +424,9 @@ async def test_chat_endpoint_auto_steers_same_topic_active_run(tmp_path: Path) -
         body1 = res1.json()
         run1_id = body1["session_run"]["id"]
         topic_id = body1["topic"]["id"]
+        assert body1["assistant_message"] is not None
+        assert body1["assistant_message"]["metadata"]["source"] == "heavy_ack"
+        assert body1["assistant_message"]["metadata"]["ack_kind"] == "new_run"
 
         await asyncio.wait_for(turn1_started.wait(), timeout=3.0)
 
@@ -437,6 +440,9 @@ async def test_chat_endpoint_auto_steers_same_topic_active_run(tmp_path: Path) -
         assert body2["session_run"]["id"] == run1_id
         assert body2["user_message"]["metadata"]["steered_run_id"] == run1_id
         assert body2["user_message"]["metadata"].get("session_run_id") is None
+        assert body2["assistant_message"] is not None
+        assert body2["assistant_message"]["metadata"]["source"] == "heavy_ack"
+        assert body2["assistant_message"]["metadata"]["ack_kind"] == "steer"
 
         # Router should have received the active run in its context
         assert len(mock_llm.received_active_runs) == 2
@@ -518,6 +524,133 @@ async def test_chat_endpoint_cancel_action_stops_active_run(tmp_path: Path) -> N
         assert body2["session_run"]["status"] == "cancelled"
         assert body2["assistant_message"] is not None
         assert len(db.list_session_runs(limit=10)) == 1
+
+        await app.state.fast_path.shutdown()
+        await app.state.task_manager.shutdown()
+
+
+class _HITLChatResumeMockLLM(_APISteeringMockLLM):
+    """Mock LLM that triggers a HITL confirmation in turn 1 and records stream_heavy_ack calls."""
+
+    def __init__(self, hitl_reached: asyncio.Event) -> None:
+        super().__init__(asyncio.Event(), asyncio.Event())
+        self.hitl_reached = hitl_reached
+        self.ack_calls: list[dict[str, Any]] = []
+
+    async def stream_heavy_ack(
+        self,
+        content: str,
+        history: list[dict[str, Any]],
+        topic_title: str,
+        *,
+        ack_kind: str = "new_run",
+        run_context: Optional[str] = None,
+    ):
+        self.ack_calls.append(
+            {
+                "content": content,
+                "ack_kind": ack_kind,
+                "run_context": run_context,
+                "topic_title": topic_title,
+            }
+        )
+        if ack_kind == "hitl_resume":
+            yield "收到你的纠正啦，这就改成正确的文章继续发布！"
+        else:
+            yield "收到！我这就开始帮你发布，完成后马上告诉你~"
+
+    async def run_agent_turn(self, *, input_data: Any, **kwargs: Any) -> Any:
+        self.received_agent_inputs.append(input_data)
+        if len(self.received_agent_inputs) == 1:
+            return SimpleNamespace(
+                id="int_hitl_1",
+                steps=[
+                    SimpleNamespace(
+                        type="function_call",
+                        id="call_hitl_1",
+                        name="request_human_approval",
+                        arguments={
+                            "prompt": "确认要发布这篇内容到小红书吗？",
+                            "options": [
+                                {"label": "确认发布", "value": "approve", "approved": True},
+                                {"label": "取消", "value": "reject", "approved": False},
+                            ],
+                        },
+                    )
+                ],
+                output_text="",
+            )
+        return SimpleNamespace(
+            id=f"int_hitl_{len(self.received_agent_inputs)}",
+            steps=[],
+            output_text="已按纠正后的文章完成发布！",
+        )
+
+
+@pytest.mark.asyncio
+async def test_chat_endpoint_emits_fast_ack_when_resuming_hitl_via_chat(tmp_path: Path) -> None:
+    cfg = _make_test_settings(tmp_path)
+    db = Database(cfg.database_path)
+    db.init_db()
+    bus = EventBus()
+    hitl_reached = asyncio.Event()
+    mock_llm = _HITLChatResumeMockLLM(hitl_reached)
+    registry = AdapterRegistry([InternalAgentAdapter(default_model="mock-gemini", api_key_configured=True)])
+    app = create_app(settings=cfg, db=db, llm=mock_llm, event_bus=bus, adapter_registry=registry)  # type: ignore[arg-type]
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        res1 = await client.post("/api/chat", json={"content": "帮我发布文章到小红书"})
+        assert res1.status_code == 200
+        body1 = res1.json()
+        run1_id = body1["session_run"]["id"]
+        topic_id = body1["topic"]["id"]
+        assert body1["assistant_message"]["metadata"]["ack_kind"] == "new_run"
+
+        # Wait until the run pauses at waiting_input
+        for _ in range(100):
+            r = (await client.get(f"/api/runs/{run1_id}")).json()
+            if r["status"] == "waiting_input":
+                break
+            await asyncio.sleep(0.02)
+        else:
+            pytest.fail("Run did not reach waiting_input")
+
+        # User describes the problem in chat instead of clicking the HITL button
+        mock_llm.next_route_action = "steer"
+        res2 = await client.post(
+            "/api/chat",
+            json={"content": "不对哦，你内容写错了：应该发《一个真正好用的 AI 私人助理》"},
+        )
+        assert res2.status_code == 200
+        body2 = res2.json()
+        assert body2["steered_run_id"] == run1_id
+        assert body2["assistant_message"] is not None
+        assert body2["assistant_message"]["metadata"]["source"] == "heavy_ack"
+        assert body2["assistant_message"]["metadata"]["ack_kind"] == "hitl_resume"
+
+        # Wait for the run and ack streaming to complete
+        task = app.state.task_manager._tasks.get(run1_id)
+        if task is not None:
+            await asyncio.wait_for(task, timeout=5.0)
+        await asyncio.sleep(0.1)
+
+        assert any(
+            c["ack_kind"] == "hitl_resume" and "确认要发布这篇内容到小红书吗" in (c["run_context"] or "")
+            for c in mock_llm.ack_calls
+        )
+
+        msgs = (await client.get(f"/api/messages?topic_id={topic_id}")).json()["messages"]
+        assistant_msgs = [m for m in msgs if m["role"] == "assistant"]
+        ack_msgs = [m for m in assistant_msgs if (m.get("metadata") or {}).get("source") == "heavy_ack"]
+        final_msgs = [m for m in assistant_msgs if (m.get("metadata") or {}).get("source") == "heavy_agent"]
+        assert len(ack_msgs) == 2
+        assert any("收到你的纠正啦" in m["content"] for m in ack_msgs)
+        assert len(final_msgs) == 1
+        assert "已按纠正后的文章完成发布" in final_msgs[0]["content"]
+
+        # Ensure heavy_ack messages are excluded when exclude_interim=True (routing context)
+        routing_msgs = db.get_recent_messages_with_topic(limit=20, topic_id=topic_id, exclude_interim=True)
+        assert all((m.get("metadata") or {}).get("source") != "heavy_ack" for m in routing_msgs)
 
         await app.state.fast_path.shutdown()
         await app.state.task_manager.shutdown()

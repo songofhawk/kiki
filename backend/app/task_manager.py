@@ -478,6 +478,10 @@ class TaskManager:
                 for m in raw_history
                 if m.get("id") != trigger_message_id
                 and not (m.get("session_run") and m["session_run"].get("id") == run_id)
+                and not (
+                    isinstance(m.get("metadata"), dict)
+                    and m["metadata"].get("source") == "heavy_ack"
+                )
             ]
 
             def _emit_interim_message(text: str) -> dict[str, Any]:
