@@ -755,6 +755,7 @@ class SubprocessCLIAdapter(HeavyTaskAdapter):
         proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(ctx.workspace_root),
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=self.build_env(ctx, profile),

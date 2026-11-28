@@ -222,7 +222,10 @@ async def test_workspace_layout_mounts_and_api(tmp_path: Path) -> None:
             assert Path(tws3["primary_dir"]) == expected_topic_dir
 
 
-def test_cli_adapters_env_and_add_dir_passthrough(tmp_path: Path) -> None:
+def test_cli_adapters_env_and_add_dir_passthrough(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("KIKI_CODEX_REMOTE", "off")
     ws_root = tmp_path / "kiki-ws"
     project_dir = tmp_path / "proj"
     project_dir.mkdir()

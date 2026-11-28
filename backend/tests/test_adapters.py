@@ -167,7 +167,10 @@ def test_codex_probe_uses_local_config_model(monkeypatch: pytest.MonkeyPatch):
     assert profile.model == "gpt-6.1-terra"
 
 
-def test_command_and_resume_building_for_all_cli_adapters(tmp_path: Path):
+def test_command_and_resume_building_for_all_cli_adapters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("KIKI_CODEX_REMOTE", "off")
     ctx = _make_context(tmp_path, "修复 auth.py 中的竞态条件")
     decision = {"decision": "approve", "approved": True, "comment": "可以继续"}
 
@@ -192,6 +195,57 @@ def test_command_and_resume_building_for_all_cli_adapters(tmp_path: Path):
         resume_cmd = adapter.build_resume_command(bin_name, ctx, profile, "sess_123", decision)
         assert resume_cmd is not None
         assert "sess_123" in resume_cmd
+        if isinstance(adapter, CodexAdapter):
+            assert "--skip-git-repo-check" in resume_cmd
+
+
+def test_codex_remote_app_server_command_and_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import socket as pysocket
+
+    ctx = _make_context(tmp_path, "检查 Chrome 标签页")
+    decision = {"decision": "approve", "approved": True, "comment": "继续"}
+    codex = CodexAdapter()
+    profile = codex.select_profile(ctx.user_content)
+
+    # 1. Explicit KIKI_CODEX_REMOTE=unix:// omits local-only flags rejected by `--remote`
+    monkeypatch.setenv("KIKI_CODEX_REMOTE", "unix://")
+    cmd = codex.build_command("codex", ctx, profile)
+    assert cmd[:5] == ["codex", "exec", "--remote", "unix://", "--json"]
+    assert "--sandbox" not in cmd
+    assert "--skip-git-repo-check" not in cmd
+    assert "--add-dir" not in cmd
+
+    resume_cmd = codex.build_resume_command("codex", ctx, profile, "sess_456", decision)
+    assert resume_cmd is not None
+    assert resume_cmd[:7] == ["codex", "exec", "resume", "--remote", "unix://", "sess_456", "--json"]
+    assert "--skip-git-repo-check" not in resume_cmd
+
+    # 2. Auto-detection enables `--remote unix://` when app-server control socket exists
+    import tempfile
+
+    monkeypatch.setenv("KIKI_CODEX_REMOTE", "auto")
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="kc_") as short_dir:
+        fake_home = Path(short_dir)
+        ctrl_dir = fake_home / "app-server-control"
+        ctrl_dir.mkdir(parents=True)
+        monkeypatch.setenv("CODEX_HOME", str(fake_home))
+
+        # Without socket -> standalone mode
+        cmd_no_sock = codex.build_command("codex", ctx, profile)
+        assert "--remote" not in cmd_no_sock
+        assert "--sandbox" in cmd_no_sock
+
+        # With active Unix socket -> remote app-server mode
+        sock_path = ctrl_dir / "app-server-control.sock"
+        srv = pysocket.socket(pysocket.AF_UNIX, pysocket.SOCK_STREAM)
+        try:
+            srv.bind(str(sock_path))
+            cmd_auto = codex.build_command("codex", ctx, profile)
+            assert cmd_auto[:5] == ["codex", "exec", "--remote", "unix://", "--json"]
+        finally:
+            srv.close()
 
 
 def test_stream_json_parsing_for_codex_claude_and_chinese_adapters(tmp_path: Path):

@@ -7,6 +7,7 @@ import glob
 import hashlib
 import json
 import os
+import stat
 import tomllib
 from dataclasses import replace
 from pathlib import Path
@@ -186,12 +187,55 @@ class CodexAdapter(SubprocessCLIAdapter):
             return replace(info, default_model=local_model)
         return info
 
+    @staticmethod
+    def _resolve_remote_addr(*, has_model_override: bool = False) -> Optional[str]:
+        """Resolve optional Codex app-server remote address (`--remote <ADDR>`).
+
+        Controlled by ``KIKI_CODEX_REMOTE``:
+        - ``off`` / ``false`` / ``0`` / ``none``: always use standalone ``codex exec``
+        - Explicit endpoint (e.g. ``unix://``, ``ws://127.0.0.1:4500``): always use it
+        - Unset or ``auto`` (default): use ``unix://`` when the local app-server daemon
+          control socket exists (unless a per-request model override requires local CLI flags).
+        """
+        raw = os.getenv("KIKI_CODEX_REMOTE", "auto").strip()
+        lowered = raw.lower()
+        if lowered in ("off", "false", "0", "none"):
+            return None
+        if raw and lowered != "auto":
+            return raw
+        if has_model_override:
+            return None
+        codex_home = Path(os.getenv("CODEX_HOME", os.path.expanduser("~/.codex")))
+        sock_path = codex_home / "app-server-control" / "app-server-control.sock"
+        try:
+            st = os.stat(sock_path)
+            if stat.S_ISSOCK(st.st_mode):
+                return "unix://"
+        except OSError:
+            return None
+        return None
+
     def build_command(
         self,
         binary: str,
         ctx: AdapterContext,
         profile: ExecutionProfile,
     ) -> list[str]:
+        env_model = os.getenv(self.env_model_var, "").strip() if self.env_model_var else ""
+        has_model_override = bool(ctx.model_override or env_model)
+        remote_addr = self._resolve_remote_addr(has_model_override=has_model_override)
+        if remote_addr:
+            # `codex exec --remote` only accepts prompt, resume by UUID, and output options;
+            # sandbox/model/MCP settings are managed on the app-server itself.
+            return [
+                binary,
+                "exec",
+                "--remote",
+                remote_addr,
+                "--json",
+                ctx.build_task_prompt(),
+            ]
+
         sandbox_mode = os.getenv("KIKI_CODEX_SANDBOX", "workspace-write").strip() or "workspace-write"
         cmd = [
             binary,
@@ -202,8 +246,7 @@ class CodexAdapter(SubprocessCLIAdapter):
             "--skip-git-repo-check",
         ]
         # Respect ~/.codex/config.toml default model unless explicitly overridden via request or env
-        env_model = os.getenv(self.env_model_var, "").strip() if self.env_model_var else ""
-        if ctx.model_override or env_model:
+        if has_model_override:
             cmd.extend(["--model", profile.model])
         for extra_dir in ctx.extra_dirs:
             if extra_dir.is_dir():
@@ -224,12 +267,26 @@ class CodexAdapter(SubprocessCLIAdapter):
         decision_payload: dict[str, Any],
     ) -> Optional[list[str]]:
         followup_prompt = _format_followup_prompt(decision_payload)
+        env_model = os.getenv(self.env_model_var, "").strip() if self.env_model_var else ""
+        remote_addr = self._resolve_remote_addr(has_model_override=bool(ctx.model_override or env_model))
+        if remote_addr:
+            return [
+                binary,
+                "exec",
+                "resume",
+                "--remote",
+                remote_addr,
+                session_id,
+                "--json",
+                followup_prompt,
+            ]
         return [
             binary,
             "exec",
             "resume",
             session_id,
             "--json",
+            "--skip-git-repo-check",
             followup_prompt,
         ]
 
