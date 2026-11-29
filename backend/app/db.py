@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS session_runs (
     status TEXT CHECK(status IN ('queued', 'running', 'waiting_input', 'completed', 'failed', 'cancelled')) DEFAULT 'queued',
     current_step TEXT,
     error_message TEXT,
+    artifact_requirement TEXT,
+    verification_status TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY(topic_id) REFERENCES topics(id) ON DELETE CASCADE,
@@ -64,6 +66,7 @@ CREATE TABLE IF NOT EXISTS step_logs (
     action_type TEXT NOT NULL,
     detail TEXT NOT NULL,
     status TEXT CHECK(status IN ('success', 'failed', 'in_progress')) NOT NULL,
+    evidence JSON,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY(run_id) REFERENCES session_runs(id) ON DELETE CASCADE
 );
@@ -201,6 +204,13 @@ class Database:
                 conn.execute("ALTER TABLE topics ADD COLUMN workspace_dir TEXT")
             if "summary_msg_count" not in cols:
                 conn.execute("ALTER TABLE topics ADD COLUMN summary_msg_count INTEGER DEFAULT 0")
+            run_cols = {row["name"] for row in conn.execute("PRAGMA table_info(session_runs)")}
+            for name in ("artifact_requirement", "verification_status"):
+                if name not in run_cols:
+                    conn.execute(f"ALTER TABLE session_runs ADD COLUMN {name} TEXT")
+            step_cols = {row["name"] for row in conn.execute("PRAGMA table_info(step_logs)")}
+            if "evidence" not in step_cols:
+                conn.execute("ALTER TABLE step_logs ADD COLUMN evidence JSON")
             self._init_fts(conn)
             conn.commit()
 
@@ -520,6 +530,10 @@ class Database:
     # ------------------------------------------------------------------
     # SessionRuns, StepLogs, Artifacts
     # ------------------------------------------------------------------
+    @staticmethod
+    def _step_log_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {**dict(row), "evidence": _parse_metadata(row["evidence"]) or None}
+
     def _hydrate_run_row(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         run_id = row["id"]
         step_rows = conn.execute(
@@ -538,9 +552,11 @@ class Database:
             "status": row["status"],
             "current_step": row["current_step"],
             "error_message": row["error_message"],
+            "artifact_requirement": row["artifact_requirement"],
+            "verification_status": row["verification_status"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
-            "step_logs": [dict(s) for s in step_rows],
+            "step_logs": [self._step_log_dict(s) for s in step_rows],
             "artifacts": [dict(a) for a in art_rows],
             "raw_logs": [],
             "hitl_request": None,
@@ -554,6 +570,7 @@ class Database:
         status: str = "queued",
         current_step: Optional[str] = None,
         run_id: Optional[str] = None,
+        artifact_requirement: Optional[str] = None,
     ) -> dict[str, Any]:
         rid = run_id or _new_id("run")
         now = utc_now_iso()
@@ -561,10 +578,10 @@ class Database:
             conn.execute(
                 """
                 INSERT INTO session_runs
-                    (id, topic_id, trigger_message_id, agent_type, status, current_step, error_message, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                    (id, topic_id, trigger_message_id, agent_type, status, current_step, artifact_requirement, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (rid, topic_id, trigger_message_id, agent_type, status, current_step, now, now),
+                (rid, topic_id, trigger_message_id, agent_type, status, current_step, artifact_requirement, now, now),
             )
             conn.execute("UPDATE topics SET updated_at = ? WHERE id = ?", (now, topic_id))
             conn.commit()
@@ -578,6 +595,8 @@ class Database:
         status: Optional[str] = None,
         current_step: Optional[str] = None,
         error_message: Optional[str] = None,
+        artifact_requirement: Optional[str] = None,
+        verification_status: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
         fields: list[str] = []
         values: list[Any] = []
@@ -590,6 +609,12 @@ class Database:
         if error_message is not None:
             fields.append("error_message = ?")
             values.append(error_message)
+        if artifact_requirement is not None:
+            fields.append("artifact_requirement = ?")
+            values.append(artifact_requirement)
+        if verification_status is not None:
+            fields.append("verification_status = ?")
+            values.append(verification_status)
 
         if not fields:
             return self.get_session_run(run_id)
@@ -676,7 +701,7 @@ class Database:
                 "SELECT * FROM step_logs WHERE id = ?",
                 (cur.lastrowid,),
             ).fetchone()
-            return dict(row)
+            return self._step_log_dict(row)
 
     def update_step_log(
         self,
@@ -700,7 +725,22 @@ class Database:
                 "SELECT * FROM step_logs WHERE id = ?",
                 (step_log_id,),
             ).fetchone()
-            return dict(row) if row else None
+            return self._step_log_dict(row) if row else None
+
+    def record_step_evidence(self, run_id: str, step_id: int, evidence: dict[str, Any]) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE step_logs SET evidence = ? WHERE id = ? AND run_id = ?",
+                (json.dumps(evidence, ensure_ascii=False), step_id, run_id),
+            )
+            conn.commit()
+
+    def list_run_artifacts(self, run_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM artifacts WHERE run_id = ? ORDER BY created_at, rowid", (run_id,),
+            ).fetchall()
+            return [dict(row) for row in rows]
 
     def add_artifact(
         self,
@@ -783,7 +823,7 @@ class Database:
                     f"SELECT * FROM step_logs WHERE run_id IN ({rph}) ORDER BY step_number ASC, id ASC",
                     found_run_ids,
                 ).fetchall():
-                    steps_by_run.setdefault(srow["run_id"], []).append(dict(srow))
+                    steps_by_run.setdefault(srow["run_id"], []).append(self._step_log_dict(srow))
 
                 arts_by_run: dict[str, list[dict[str, Any]]] = {}
                 for arow in conn.execute(
@@ -802,6 +842,8 @@ class Database:
                         "status": rrow["status"],
                         "current_step": rrow["current_step"],
                         "error_message": rrow["error_message"],
+                        "artifact_requirement": rrow["artifact_requirement"],
+                        "verification_status": rrow["verification_status"],
                         "created_at": rrow["created_at"],
                         "updated_at": rrow["updated_at"],
                         "step_logs": steps_by_run.get(rid, []),

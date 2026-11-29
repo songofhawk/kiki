@@ -13,6 +13,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Optional
 
+from ..tools import image_tool_failure
+
 _IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg")
 
 
@@ -425,6 +427,9 @@ class CodexAdapter(SubprocessCLIAdapter):
     ) -> None:
         seen_hashes: set[str] = set()
         img_index = 0
+        started_at = float(state.extra.get("started_at") or 0.0)
+        run = ctx.db.get_session_run(ctx.run_id) or {}
+        requires_artifact = bool(run.get("artifact_requirement"))
 
         # 1. Extract images emitted by Codex built-in imagegen tool from its rollout JSONL
         for rollout_path in self._find_rollout_files(state.session_id or ""):
@@ -457,6 +462,9 @@ class CodexAdapter(SubprocessCLIAdapter):
                                 desc = str(item.get("revisedPrompt") or "Codex 生成图片").strip()
                                 candidates.append((item["result"].strip(), "image/png", desc))
                         elif ev_type == "response_item" and payload.get("type") == "custom_tool_call_output":
+                            child_error = image_tool_failure(raw_line)
+                            if child_error:
+                                state.extra["artifact_error"] = child_error
                             output = payload.get("output")
                             if isinstance(output, list):
                                 for entry in output:
@@ -499,7 +507,7 @@ class CodexAdapter(SubprocessCLIAdapter):
             full_path = candidate if candidate.is_absolute() else (ctx.workspace_root / candidate)
             try:
                 resolved = full_path.resolve()
-                if not resolved.is_file():
+                if not resolved.is_file() or (requires_artifact and resolved.stat().st_mtime < started_at):
                     continue
                 raw_bytes = resolved.read_bytes()
                 digest = hashlib.sha256(raw_bytes).hexdigest()
@@ -516,10 +524,9 @@ class CodexAdapter(SubprocessCLIAdapter):
                 continue
 
         # 3. Scan artifacts_dir for image files saved directly by shell/browser tools during this run
-        started_at = float(state.extra.get("started_at") or 0.0)
         if ctx.artifacts_dir and ctx.artifacts_dir.is_dir():
             run_sub = ctx.artifacts_dir / ctx.run_id
-            scan_dirs = [ctx.artifacts_dir] + ([run_sub] if run_sub.is_dir() else [])
+            scan_dirs = [run_sub] if requires_artifact else [ctx.artifacts_dir, run_sub]
             for scan_dir in scan_dirs:
                 try:
                     entries = sorted(scan_dir.iterdir(), key=lambda p: p.name)
@@ -532,7 +539,8 @@ class CodexAdapter(SubprocessCLIAdapter):
                         continue
                     try:
                         st = entry.stat()
-                        if started_at > 0 and st.st_mtime < started_at - 1.0:
+                        tolerance = 0 if requires_artifact else 1.0
+                        if started_at > 0 and st.st_mtime < started_at - tolerance:
                             continue
                         raw_bytes = entry.read_bytes()
                         if len(raw_bytes) < 64:

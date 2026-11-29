@@ -119,6 +119,7 @@ CREATE TABLE IF NOT EXISTS workspace_mounts (
 * **跨 Agent 透传协议**：
   1. 内置 `WorkspaceToolExecutor` 按任务动态绑定当前话题的允许目录集，产物归档至话题 `artifacts/`；
   2. 外部 CLI Agent 通过进程 `cwd`、原生多目录参数（如 Claude Code / Codex 的 `--add-dir`）、标准化环境变量（`KIKI_WORKSPACE_ROOT`、`KIKI_TOPIC_DIR`、`KIKI_ARTIFACTS_DIR`、`KIKI_SHARED_DIR`、`KIKI_RULES_DIR`、`KIKI_PRIMARY_DIR`、`KIKI_EXTRA_DIRS`）以及 Prompt 工作区声明四重透传。
+  3. 本轮交付文件放在 `artifacts/<run_id>/`，Shell 与 CLI 可通过 `KIKI_RUN_ARTIFACTS_DIR` 取得该路径。执行本轮保存的脚本时，使用写入工具返回的绝对路径。
 
 ---
 
@@ -219,8 +220,10 @@ CREATE TABLE IF NOT EXISTS workspace_mounts (
   * 左：奔跑 Kiki 图像 (`running`)
   * 中：实时刷新的单行 `current_step`（如 `正在读取 error.log...`）
   * 右：运行耗时计时器与 `取消` 按钮。
+  * 文件交付任务在核验本轮产物后显示「已完成」。发现明确的子任务错误时显示「任务执行失败」，缺少可核验产物时显示「结果未验证」，可从卡片重试。
 * **L2 展开层（点击卡片展开）**：
   * 展示已执行步骤的时间线列表（Step Logs）。
+  * Shell 步骤可查看持久化的工作目录、退出码和已识别的子任务错误。
   * 展示当前已生成的产物列表（Artifacts）。
 * **L3 极客层（点击右上角 `>_` 终端图标）**：
   * 右侧弹出 Log Drawer，展示后台 Agent 原生的 Terminal NDJSON/Shell 标准输出流。

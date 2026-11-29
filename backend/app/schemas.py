@@ -7,6 +7,9 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field
 
 
+ArtifactRequirement = Literal["image", "pdf", "document", "spreadsheet", "presentation", "file"]
+
+
 class RouteDecision(BaseModel):
     path: Literal["fast", "heavy"] = Field(
         description="fast for lightweight chat/Q&A; heavy for multi-step coding, analysis, file/shell tasks"
@@ -25,6 +28,10 @@ class RouteDecision(BaseModel):
     agent_type: Optional[str] = Field(
         default=None,
         description="Explicitly requested Heavy-Path agent ID (e.g. codex, claude_code, internal_agent) if mentioned by user or continuing a previous agent task, else null",
+    )
+    artifact_requirement: ArtifactRequirement | Literal["none"] | None = Field(
+        default=None,
+        description="Type of new file explicitly requested as a deliverable. Use 'none' when no file is requested.",
     )
     run_action: Literal["new_run", "steer", "cancel", "none"] = Field(
         default="new_run",
@@ -226,6 +233,7 @@ class StepLogItem(BaseModel):
     detail: str
     status: Literal["success", "failed", "in_progress"]
     created_at: str
+    evidence: Optional[dict[str, Any]] = None
 
 
 class ArtifactItem(BaseModel):
@@ -259,6 +267,8 @@ class SessionRunDetail(BaseModel):
     ]
     current_step: Optional[str] = None
     error_message: Optional[str] = None
+    artifact_requirement: Optional[ArtifactRequirement] = None
+    verification_status: Optional[Literal["verified", "unverified"]] = None
     created_at: str
     updated_at: str
     step_logs: list[StepLogItem] = Field(default_factory=list)

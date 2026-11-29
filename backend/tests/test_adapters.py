@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shlex
 import stat
 import sys
 from pathlib import Path
@@ -1116,6 +1117,27 @@ async def test_run_shell_grep_no_match_is_not_error(tmp_path: Path):
     out4, err4 = await executor.run_shell("run-1", "false")
     assert err4 is True
     assert "[exit code 1]" in out4
+
+
+@pytest.mark.asyncio
+async def test_run_shell_uses_the_saved_script_path(tmp_path: Path):
+    workspace = tmp_path / "workspace with spaces"
+    workspace.mkdir()
+    ctx = _make_context(workspace)
+    old_script = workspace / "generate_cover.py"
+    old_script.write_text("print('OLD COVER')", encoding="utf-8")
+    saved = ctx.register_artifact("generate_cover.py", "print('NEW COVER')", file_type="code")
+
+    python = shlex.quote(sys.executable)
+    output, is_error = await ctx.tool_executor.run_shell(ctx.run_id, f"{python} generate_cover.py")
+    assert is_error
+    assert "OLD COVER" not in output
+
+    shell_path = saved.split("Shell path: ", 1)[1]
+    assert shell_path in output
+    output, is_error = await ctx.tool_executor.run_shell(ctx.run_id, f"{python} {shell_path}")
+    assert not is_error
+    assert "NEW COVER" in output
 
 
 

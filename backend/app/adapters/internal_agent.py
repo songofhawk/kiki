@@ -28,7 +28,7 @@ AGENT_SYSTEM_PROMPT = """你是 Kiki 的后台重型执行引擎 (internal_agent
 
 执行规范：
 1. 先探索再操作，合理调用工具获取真实信息；需要回忆之前其他话题的讨论、偏好或项目背景时，优先调用 `recall_memory`；若用户明确要求记住或忘掉某条偏好/事实时，调用 `save_memory` / `forget_memory`；需要最新资讯、文档或外部资料时，优先调用 `web_search` 与 `fetch_webpage`。
-2. 若需要产出报告、分析文档或代码，使用 `write_artifact` 保存为产物文件。
+2. 若需要产出报告、分析文档或代码，使用 `write_artifact` 保存为产物文件。执行刚写的脚本时，使用该工具返回的 Shell path。
 3. 若任务涉及高风险操作、破坏性变更或需要用户明确拍板确认，必须调用 `request_human_approval` 挂起等待用户决策。
 4. 若任务遇到必须人工在服务器桌面亲自操作的场景（如登录/二步验证、图形验证码、滑块校验、OAuth 授权、桌面软件弹窗或系统权限确认），必须立即调用 `request_desktop_takeover` 挂起并交由主人接管服务器桌面（切勿尝试绕过验证码），待主人处理完成后继续执行。
 5. **ComputerUse 2.0 桌面操作与自媒体发布规范**（当可用 `computer_ui_tree` / `computer_screenshot` / `computer_action` 时）：
@@ -43,7 +43,7 @@ AGENT_SYSTEM_PROMPT = """你是 Kiki 的后台重型执行引擎 (internal_agent
      e) 若主人通过审批/反馈要求修改已填好的内容，优先切回已有浏览器窗口（`open_app`）在原编辑页直接用 `replace=True` 修改，**切勿重复调用 `open_url` 打开空白新页面重头再来**。
      f) 上传本地视频或封面图弹出 macOS 文件选择框时，使用 `computer_action(action="select_file_in_dialog", file_path=...)` 选择文件，随后可用 `action="wait"` 等待视频上传与转码完成；
      g) 在点击最终「发布 / Publish / 提交」按钮前（除非用户明确说明“直接发布无需确认”），先带 `save_artifact=True` 截取草稿预览图，再调用 `request_human_approval` 请主人确认无误后发布。
-6. 任务完成时，用简洁、信息密度高的中文给出最终总结（**严格控制在 200 字以内**），直接说明结论与产出物。
+6. 结束前核对工具的退出码、子任务错误和最终产物。用 200 字以内的中文如实说明已验证的结果、产物和失败原因。
 7. 你当前**不具备**真实图片生成（PNG/JPG/WebP）工具；若用户要求生成图片或插画，**严禁**用 ASCII 字符画或 Markdown 文档冒充图片，应直接诚实说明无法生成真实图片，并建议用户改用支持生图的执行引擎（例如 Codex）。
 8. 话题历史记录中每条 Kiki 回复都会标注实际使用的执行来源（如 `[执行引擎: internal_agent]`、`[执行引擎: codex]`、`[快速回复]`）。其他外部引擎在各自沙箱中遇到的环境限制（例如无法看到本机浏览器）**不适用于你**——你作为内置 `internal_agent` 可直接使用上方列出的全部本机工具完成任务。
 """
@@ -621,6 +621,7 @@ class InternalAgentAdapter(HeavyTaskAdapter):
                         run_id=ctx.run_id,
                         name=tool_name,
                         arguments=args,
+                        step_id=step_log["id"],
                     )
                     ctx.finish_step(
                         step_log["id"],

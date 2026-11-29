@@ -14,9 +14,11 @@ from .adapters import (
     ThinkingLevel,
     create_default_registry,
 )
+from .artifact_verification import ARTIFACT_LABELS
 from .config import Settings
 from .db import Database
 from .llm import KikiLLMClient
+from .schemas import ArtifactRequirement
 from .sse import EventBus
 from .tools import WorkspaceToolExecutor
 from .workspace import WorkspaceManager
@@ -195,7 +197,7 @@ class TaskManager:
         states = set(self._run_states.values())
         if "waiting_input" in states:
             return "waiting_input"
-        if "running" in states or "queued" in states:
+        if states.intersection({"running", "queued", "verifying"}):
             return "running"
         return "idle"
 
@@ -211,6 +213,7 @@ class TaskManager:
         agent_type: Optional[str] = None,
         model_override: Optional[str] = None,
         thinking_override: Optional[ThinkingLevel] = None,
+        artifact_requirement: ArtifactRequirement | None = None,
     ) -> dict[str, Any]:
         default_agent = (
             self.settings.default_heavy_agent if self.settings else "internal_agent"
@@ -224,6 +227,7 @@ class TaskManager:
             agent_type=canonical_type,
             status="queued",
             current_step=f"任务已入队（{adapter.display_name}），Kiki 准备出发...",
+            artifact_requirement=artifact_requirement,
         )
         run_id = run["id"]
         # Link run_id and agent_type back onto trigger message metadata
@@ -269,7 +273,7 @@ class TaskManager:
         active_ids = [
             rid
             for rid, tid in self._run_topics.items()
-            if tid == topic_id and self._run_states.get(rid) in ("queued", "running", "waiting_input")
+            if tid == topic_id and self._run_states.get(rid) in ("queued", "running", "waiting_input", "verifying")
         ]
         for rid in reversed(active_ids):
             run = self.db.get_session_run(rid)
@@ -300,6 +304,7 @@ class TaskManager:
         *,
         message_id: str,
         content: str,
+        artifact_requirement: ArtifactRequirement | None = None,
     ) -> Optional[dict[str, Any]]:
         """Queue a mid-run user follow-up message onto an active SessionRun."""
         run = self.db.get_session_run(run_id)
@@ -331,6 +336,7 @@ class TaskManager:
         self.db.update_session_run(
             run_id,
             current_step=f"收到补充指令，正在整合：{preview[:48]}",
+            artifact_requirement=artifact_requirement,
         )
         self.event_bus.append_raw_log(
             run_id,
@@ -487,7 +493,10 @@ class TaskManager:
                 )
             ]
 
-            def _emit_interim_message(text: str) -> dict[str, Any]:
+            def _emit_interim_message(text: str) -> dict[str, Any] | None:
+                current_run = self.db.get_session_run(run_id)
+                if current_run and current_run.get("artifact_requirement"):
+                    return None
                 interim_msg = self.db.create_message(
                     topic_id=topic_id,
                     role="assistant",
@@ -513,6 +522,7 @@ class TaskManager:
                 ensure_dirs=True,
             )
             scoped_executor = self.tool_executor.for_workspace(resolved_ws)
+            (scoped_executor.artifacts_dir / run_id).mkdir(exist_ok=True)
             rule_files = self.workspace_manager.list_rule_files(resolved_ws.topic_dir)
 
             ctx = AdapterContext(
@@ -554,6 +564,39 @@ class TaskManager:
             max_steps_reached = bool(result_meta.get("max_steps_reached"))
             step_budget = result_meta.get("step_budget")
 
+            run = self.db.get_session_run(run_id) or {}
+            requirement = run.get("artifact_requirement")
+            verification_status = None
+            verification_error = None
+            if requirement:
+                self._run_states[run_id] = "verifying"
+                self.db.update_session_run(run_id, current_step="正在核验本轮产物")
+                self._publish_run_update(run_id)
+                if await scoped_executor.verify_run_artifacts(run_id, requirement):
+                    verification_status = "verified"
+                else:
+                    last_shell = next(
+                        (step for step in reversed(run.get("step_logs", [])) if step["action_type"] == "shell_exec"),
+                        {},
+                    )
+                    evidence = last_shell.get("evidence") or {}
+                    child_error = result_meta.get("artifact_error") or next(
+                        (
+                            step_evidence["child_error"]
+                            for step in reversed(run.get("step_logs", []))
+                            if (step_evidence := step.get("evidence")) and step_evidence.get("child_error")
+                        ),
+                        None,
+                    )
+                    if not child_error and last_shell.get("status") == "failed" and evidence.get("exit_code"):
+                        child_error = "命令执行超时" if evidence.get("timed_out") else f"命令退出码 {evidence['exit_code']}"
+                    verification_error = f"本轮未核验到新生成的可用{ARTIFACT_LABELS[requirement]}。"
+                    if child_error:
+                        verification_error = f"{child_error}。{verification_error}"
+                    else:
+                        verification_status = "unverified"
+                    summary = verification_error
+
             self._run_states.pop(run_id, None)
             self.event_bus.clear_hitl_request(run_id)
             if max_steps_reached:
@@ -562,14 +605,26 @@ class TaskManager:
                     run_id,
                     status="failed",
                     current_step=f"已达最大步数上限{limit_label}",
-                    error_message=f"已达到最大执行步数上限{limit_label}，任务尚未完全收敛",
+                    error_message=verification_error or f"已达到最大执行步数上限{limit_label}，任务尚未完全收敛",
                 )
+                completion_event = "run_max_steps_reached"
+            elif verification_error:
+                self.db.update_session_run(
+                    run_id,
+                    status="failed",
+                    current_step="结果未验证" if verification_status == "unverified" else "任务执行失败",
+                    error_message=verification_error,
+                    verification_status=verification_status,
+                )
+                completion_event = "run_result_unverified" if verification_status == "unverified" else "run_failed"
             else:
                 self.db.update_session_run(
                     run_id,
                     status="completed",
                     current_step="任务已完成",
+                    verification_status=verification_status,
                 )
+                completion_event = "run_completed"
             self._publish_run_update(run_id)
 
             final_metadata = {
@@ -619,20 +674,21 @@ class TaskManager:
             if updated_topic:
                 self.event_bus.publish("topic_updated", {"topic": updated_topic})
 
-            self.event_bus.publish(
-                "toast_notification",
-                {
-                    "topic_id": topic_id,
-                    "topic_title": updated_topic["title"] if updated_topic else topic_title,
-                    "run_id": run_id,
-                    "summary": summary,
-                },
-            )
+            if completion_event == "run_completed":
+                self.event_bus.publish(
+                    "toast_notification",
+                    {
+                        "topic_id": topic_id,
+                        "topic_title": updated_topic["title"] if updated_topic else topic_title,
+                        "run_id": run_id,
+                        "summary": summary,
+                    },
+                )
             self.event_bus.append_raw_log(
                 run_id,
                 json.dumps(
                     {
-                        "event": "run_max_steps_reached" if max_steps_reached else "run_completed",
+                        "event": completion_event,
                         "agent_type": adapter.agent_type,
                         "model_used": result.model_used,
                         "thinking_level_used": result.thinking_level_used,
@@ -747,6 +803,7 @@ class TaskManager:
         decision: str,
         approved: bool,
         comment: Optional[str] = None,
+        artifact_requirement: ArtifactRequirement | None = None,
     ) -> Optional[dict[str, Any]]:
         run = self.db.get_session_run(run_id)
         if not run:
@@ -761,14 +818,19 @@ class TaskManager:
         }
         event = self._hitl_events.get(run_id)
         if event is not None:
+            if artifact_requirement:
+                self.db.update_session_run(run_id, artifact_requirement=artifact_requirement)
             event.set()
         else:
             # Handle orphaned waiting_input record (e.g., after server restart)
             self.event_bus.clear_hitl_request(run_id)
+            needs_verification = approved and bool(artifact_requirement or run.get("artifact_requirement"))
             self.db.update_session_run(
                 run_id,
-                status="completed" if approved else "cancelled",
-                current_step=f"已记录决策：{decision}",
+                status="failed" if needs_verification else ("completed" if approved else "cancelled"),
+                current_step="结果未验证" if needs_verification else f"已记录决策：{decision}",
+                error_message="原执行已中断，未核验到本轮交付文件。" if needs_verification else None,
+                verification_status="unverified" if needs_verification else None,
             )
             self._publish_run_update(run_id)
 
@@ -794,6 +856,7 @@ class TaskManager:
             trigger_message_id=run["trigger_message_id"],
             user_content=str(trigger_msg.get("content") or ""),
             agent_type=run.get("agent_type"),
+            artifact_requirement=run.get("artifact_requirement"),
         )
 
     async def cancel_run(self, run_id: str) -> Optional[dict[str, Any]]:

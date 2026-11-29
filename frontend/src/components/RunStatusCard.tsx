@@ -121,6 +121,7 @@ export const RunStatusCard: React.FC<RunStatusCardProps> = ({
   const artifacts = sessionRun.artifacts ?? [];
   const hitl = sessionRun.hitl_request;
   const isWaitingInput = sessionRun.status === 'waiting_input';
+  const isUnverified = sessionRun.verification_status === 'unverified';
 
   const handleResume = async (opt: HitlOption) => {
     if (actionBusy) return;
@@ -172,6 +173,13 @@ export const RunStatusCard: React.FC<RunStatusCardProps> = ({
     (sessionRun.status === 'failed' || sessionRun.status === 'cancelled');
 
   const renderStatusIcon = () => {
+    if (isUnverified) {
+      return (
+        <div className="w-8 h-8 rounded-full bg-amber-50 border border-amber-200 flex items-center justify-center shrink-0">
+          <AlertCircle className="w-4 h-4 text-amber-700" />
+        </div>
+      );
+    }
     switch (sessionRun.status) {
       case 'queued':
         return (
@@ -221,6 +229,8 @@ export const RunStatusCard: React.FC<RunStatusCardProps> = ({
 
   const cardBorder = isWaitingInput
     ? 'border-amber-400 bg-amber-50/40'
+    : isUnverified
+    ? 'border-amber-200 bg-white'
     : sessionRun.status === 'failed'
     ? 'border-rose-200 bg-white'
     : sessionRun.status === 'completed'
@@ -372,6 +382,16 @@ export const RunStatusCard: React.FC<RunStatusCardProps> = ({
                           {step.detail}
                         </span>
                       </div>
+                      {step.evidence && (
+                        <div className="mt-0.5 text-[11px] text-[#7A7269] break-all">
+                          {[
+                            step.evidence.cwd && `工作目录 ${step.evidence.cwd}`,
+                            step.evidence.exit_code != null && `退出码 ${step.evidence.exit_code}`,
+                            step.evidence.timed_out && '命令超时',
+                            step.evidence.child_error,
+                          ].filter(Boolean).join(' · ')}
+                        </div>
+                      )}
                     </li>
                   ))}
                 </ol>

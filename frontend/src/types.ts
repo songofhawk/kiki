@@ -110,6 +110,12 @@ export interface StepLog {
   detail: string;
   status: 'success' | 'failed' | 'in_progress';
   created_at: string;
+  evidence?: {
+    cwd?: string;
+    exit_code?: number | null;
+    timed_out?: boolean;
+    child_error?: string;
+  } | null;
 }
 
 export interface Artifact {
@@ -136,6 +142,7 @@ export interface SessionRun {
   status: RunStatus;
   current_step?: string | null;
   error_message?: string | null;
+  verification_status?: 'verified' | 'unverified' | null;
   created_at: string;
   updated_at: string;
   step_logs?: StepLog[];

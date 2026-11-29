@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from .adapters import AdapterRegistry, create_default_registry
+from .artifact_verification import infer_artifact_requirement
 from .auth import AuthManager, SESSION_COOKIE_NAME
 from .config import Settings, get_settings
 from .db import Database, SETTING_DEFAULT_AGENT
@@ -962,6 +963,11 @@ def create_app(
                 user_message_id=user_msg["id"],
             )
         elif decision.path == "heavy" or decision.run_action == "steer":
+            artifact_requirement = decision.artifact_requirement
+            if artifact_requirement is None:
+                artifact_requirement = infer_artifact_requirement(req.content)
+            elif artifact_requirement == "none":
+                artifact_requirement = None
             # Guardrail: if target topic already has an active run (or router explicitly chose steer),
             # steer/resume that active run instead of spawning a duplicate concurrent run.
             # Exception: if the user explicitly switched to a different agent_type, respect the switch.
@@ -1000,6 +1006,7 @@ def create_app(
                             decision="user_message",
                             approved=True,
                             comment=effective_content,
+                            artifact_requirement=artifact_requirement,
                         )
                     except ValueError:
                         session_run = None
@@ -1008,6 +1015,7 @@ def create_app(
                         active_run["id"],
                         message_id=user_msg["id"],
                         content=effective_content,
+                        artifact_requirement=artifact_requirement,
                     )
                 if session_run is not None:
                     steered_run_id = active_run["id"]
@@ -1076,6 +1084,7 @@ def create_app(
                         agent_type=resolved_agent_type,
                         model_override=req.model,
                         thinking_override=req.thinking_level,
+                        artifact_requirement=artifact_requirement,
                     )
                 except KeyError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc

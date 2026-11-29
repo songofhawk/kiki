@@ -9,8 +9,10 @@ import shlex
 from pathlib import Path
 from typing import Any, Optional
 
+from .artifact_verification import is_deliverable
 from .config import load_settings
 from .db import Database
+from .schemas import ArtifactRequirement
 from .search import WebSearchService
 from .sse import EventBus
 from .workspace import ResolvedWorkspace
@@ -91,6 +93,24 @@ def _is_search_no_match(cmd: str, exit_code: Optional[int], stderr_lines: list[s
     return _extract_last_shell_command(cmd) in _SEARCH_NO_MATCH_COMMANDS
 
 
+def image_tool_failure(output: str) -> str | None:
+    match = re.search(r"image generation failed:\s*http\s+([45]\d\d)\b", output, re.IGNORECASE)
+    if not match:
+        return None
+    detail = f"生图服务返回 HTTP {match[1]}"
+    if "your ip is not authorized" in output.lower():
+        detail += "（当前 IP 未获授权）"
+    return detail
+
+
+def _output_excerpt(lines: list[str], limit: int) -> str:
+    text = "\n".join(lines)
+    if len(text) <= limit:
+        return text
+    half = limit // 2
+    return f"{text[:half]}\n... (output truncated) ...\n{text[-half:]}"
+
+
 def _sanitized_shell_env() -> dict[str, str]:
     clean: dict[str, str] = {}
     for k, v in os.environ.items():
@@ -137,7 +157,7 @@ AGENT_TOOL_DECLARATIONS: list[dict[str, Any]] = [
     {
         "type": "function",
         "name": "write_artifact",
-        "description": "Save a generated deliverable (report, code snippet, summary, markdown) as a run artifact.",
+        "description": "Save a file as a run artifact. To execute a script you saved, pass the exact returned Shell path to run_shell.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -164,7 +184,7 @@ AGENT_TOOL_DECLARATIONS: list[dict[str, Any]] = [
     {
         "type": "function",
         "name": "run_shell",
-        "description": "Execute a safe, non-destructive shell command in the workspace root (e.g. git status, grep, wc, ls, pytest).",
+        "description": "Execute a shell command in the workspace root. Use the Shell path returned by write_artifact for generated scripts.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -456,19 +476,13 @@ class WorkspaceToolExecutor:
         out_path = (run_dir / safe_name).resolve()
         out_path.write_text(content, encoding="utf-8")
 
-        try:
-            display_path = str(out_path.relative_to(self.workspace_root))
-        except ValueError:
-            display_path = str(out_path)
-
-        artifact = self.db.add_artifact(
-            run_id=run_id,
-            file_path=display_path,
-            file_type=file_type or "markdown",
-            description=description or f"产出文件 {safe_name}",
+        artifact = self._register_artifact_file(
+            run_id, out_path, file_type or "markdown", description,
         )
-        self.event_bus.publish("artifact_created", {"run_id": run_id, "artifact": artifact})
-        return f"Artifact saved at {display_path} (id={artifact['id']})"
+        return (
+            f"Artifact saved at {artifact['file_path']} (id={artifact['id']})\n"
+            f"Shell path: {shlex.quote(str(out_path))}"
+        )
 
     def write_binary_artifact(
         self,
@@ -487,35 +501,90 @@ class WorkspaceToolExecutor:
         out_path = (run_dir / safe_name).resolve()
         out_path.write_bytes(data)
 
-        try:
-            display_path = str(out_path.relative_to(self.workspace_root))
-        except ValueError:
-            display_path = str(out_path)
+        return self._register_artifact_file(run_id, out_path, file_type or "image", description)
 
+    def _register_artifact_file(
+        self, run_id: str, path: Path, file_type: str, description: str = "",
+    ) -> dict[str, Any]:
         artifact = self.db.add_artifact(
             run_id=run_id,
-            file_path=display_path,
-            file_type=file_type or "image",
-            description=description or f"产出文件 {safe_name}",
+            file_path=self._display_path(path),
+            file_type=file_type,
+            description=description or f"产出文件 {path.name}",
         )
         self.event_bus.publish("artifact_created", {"run_id": run_id, "artifact": artifact})
         return artifact
 
-    async def run_shell(self, run_id: str, command: str, timeout_sec: float = 300.0) -> tuple[str, bool]:
+    async def verify_run_artifacts(self, run_id: str, requirement: ArtifactRequirement) -> bool:
+        run_dir = (self.artifacts_dir / run_id).resolve()
+        if run_dir.parent != self.artifacts_dir or not run_dir.is_dir():
+            return False
+        registered = {
+            (self.workspace_root / item["file_path"]).resolve(): item
+            for item in self.db.list_run_artifacts(run_id)
+        }
+        verified = False
+        for path in sorted(run_dir.rglob("*")):
+            if path.is_symlink() or not path.resolve().is_relative_to(run_dir):
+                continue
+            item = registered.get(path)
+            if item and item["file_type"] == "image/screenshot":
+                continue
+            if _is_sensitive_path(path, run_dir):
+                continue
+            if not await asyncio.to_thread(is_deliverable, path, requirement):
+                continue
+            verified = True
+            if not item:
+                self._register_artifact_file(run_id, path, requirement)
+        return verified
+
+    def _ambiguous_script_path(self, run_id: str, command: str) -> Path | None:
+        try:
+            tokens = shlex.split(command)
+        except ValueError:
+            return None
+        if not tokens:
+            return None
+        interpreter = Path(tokens[0]).name
+        if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?|bash|sh|zsh|node|ruby|perl", interpreter):
+            if len(tokens) < 2 or tokens[1].startswith("-"):
+                return None
+            requested = Path(tokens[1])
+        elif tokens[0].startswith("./"):
+            requested = Path(tokens[0])
+        else:
+            return None
+        if requested.parent != Path("."):
+            return None
+        for item in reversed(self.db.list_run_artifacts(run_id)):
+            artifact = self.workspace_root / item["file_path"]
+            if artifact.name == requested.name:
+                return artifact
+        return None
+
+    async def run_shell(
+        self, run_id: str, command: str, timeout_sec: float = 300.0, *, step_id: int | None = None,
+    ) -> tuple[str, bool]:
         cmd = (command or "").strip()
         if not cmd:
             return "Error: empty command.", True
         for pattern in BLOCKED_SHELL_PATTERNS:
             if re.search(pattern, cmd):
                 return f"Blocked unsafe command matching safety rule: {cmd}", True
+        artifact = self._ambiguous_script_path(run_id, cmd)
+        if artifact:
+            return f"同名脚本已保存为本轮产物。请使用工具返回的绝对路径：{shlex.quote(str(artifact))}", True
 
         self.event_bus.append_raw_log(run_id, f"$ {cmd}", stream="stdout")
+        env = _sanitized_shell_env()
+        env["KIKI_RUN_ARTIFACTS_DIR"] = str(self.artifacts_dir / run_id)
         proc = await asyncio.create_subprocess_shell(
             cmd,
             cwd=str(self.workspace_root),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env=_sanitized_shell_env(),
+            env=env,
         )
 
         stdout_lines: list[str] = []
@@ -546,26 +615,35 @@ class WorkspaceToolExecutor:
             await proc.wait()
             msg = f"Command timed out after {timeout_sec}s"
             self.event_bus.append_raw_log(run_id, msg, stream="stderr")
+            if step_id is not None:
+                self.db.record_step_evidence(run_id, step_id, {
+                    "cwd": str(self.workspace_root), "exit_code": proc.returncode, "timed_out": True,
+                })
             return msg, True
 
         exit_code = proc.returncode
         no_match = _is_search_no_match(cmd, exit_code, stderr_lines)
-        is_error = exit_code != 0 and not no_match
-        combined = "\n".join(stdout_lines)
-        if stderr_lines:
-            err_text = "\n".join(stderr_lines)
-            combined = f"{combined}\n[stderr]\n{err_text}" if combined else f"[stderr]\n{err_text}"
-        if not combined:
-            combined = (
-                "(no matches, exit code 1)"
-                if no_match
-                else f"(exit code {exit_code}, no output)"
-            )
-        if exit_code != 0 and not no_match:
-            combined = f"{combined}\n[exit code {exit_code}]"
-        if len(combined) > 4000:
-            combined = combined[:4000] + "\n... (output truncated)"
-        return combined, is_error
+        child_error = image_tool_failure("\n".join(stdout_lines + stderr_lines))
+        evidence: dict[str, Any] = {"cwd": str(self.workspace_root), "exit_code": exit_code}
+        if child_error:
+            evidence["child_error"] = child_error
+        if step_id is not None:
+            self.db.record_step_evidence(run_id, step_id, evidence)
+
+        if no_match and not stdout_lines:
+            return "(no matches, exit code 1)", False
+        stdout = _output_excerpt(stdout_lines, 2500 if stderr_lines else 4000)
+        stderr = _output_excerpt(stderr_lines, 1500)
+        parts = [f"[exit code {exit_code}]"]
+        if child_error:
+            parts.append(f"[子任务失败] {child_error}")
+        if stdout:
+            parts.append(stdout)
+        if stderr:
+            parts.append(f"[stderr]\n{stderr}")
+        if not stdout and not stderr:
+            parts.append("(no output)")
+        return "\n".join(parts), bool(child_error) or (exit_code != 0 and not no_match)
 
     def recall_memory(
         self,
@@ -650,7 +728,9 @@ class WorkspaceToolExecutor:
         self.event_bus.publish("memory_updated", {"action": "deleted", "memory_id": target["id"]})
         return f"已删除匹配记忆 ({target['id']}): {target['content']}"
 
-    async def execute(self, run_id: str, name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
+    async def execute(
+        self, run_id: str, name: str, arguments: dict[str, Any], *, step_id: int | None = None,
+    ) -> tuple[str, bool]:
         """Execute a non-HITL workspace tool. Returns (result_text, is_error)."""
         try:
             if name == "list_files":
@@ -678,6 +758,7 @@ class WorkspaceToolExecutor:
                 out, is_error = await self.run_shell(
                     run_id=run_id,
                     command=str(arguments.get("command", "")),
+                    step_id=step_id,
                 )
                 return out, is_error
             if name == "web_search":

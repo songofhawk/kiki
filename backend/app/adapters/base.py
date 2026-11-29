@@ -208,9 +208,11 @@ class AdapterContext:
         if self.topic_dir is not None:
             lines.append(f"- 当前话题目录: {self.topic_dir}")
             lines.append(f"- 话题产物目录 (artifacts): {self.artifacts_dir}")
+            lines.append(f"- 本轮交付目录: {self.artifacts_dir / self.run_id}")
             lines.append(
-                f"- 图片/截图交付约定: 如需向用户展示截图、登录二维码或生成的图片，"
-                f"请直接保存为图片文件（.png/.jpg）到 {self.artifacts_dir}，切勿在回复中输出 base64 编码。"
+                "- 把本次要交付的文件保存到本轮交付目录。"
+                "若用户指定了其他输出路径，也请在本轮交付目录保留一份交付文件。"
+                "如需展示截图、登录二维码或生成的图片，请保存为图片文件，切勿在回复中输出 base64 编码。"
             )
         if self.shared_dir is not None:
             lines.append(f"- 共享资源目录 (shared): {self.shared_dir}")
@@ -621,6 +623,7 @@ class SubprocessCLIAdapter(HeavyTaskAdapter):
         env["KIKI_TOPIC_ID"] = ctx.topic_id
         env["KIKI_PRIMARY_DIR"] = str(ctx.workspace_root)
         env["KIKI_ARTIFACTS_DIR"] = str(ctx.artifacts_dir)
+        env["KIKI_RUN_ARTIFACTS_DIR"] = str(ctx.artifacts_dir / ctx.run_id)
         if ctx.kiki_workspace_root is not None:
             env["KIKI_WORKSPACE_ROOT"] = str(ctx.kiki_workspace_root)
         if ctx.topic_dir is not None:
@@ -972,6 +975,9 @@ class SubprocessCLIAdapter(HeavyTaskAdapter):
                 ),
             )
 
+        ctx.db.record_step_evidence(ctx.run_id, init_step["id"], {
+            "cwd": str(ctx.workspace_root), "exit_code": returncode,
+        })
         ctx.finish_step(init_step["id"], status="success" if returncode == 0 else "failed")
 
         if returncode != 0:
@@ -989,5 +995,8 @@ class SubprocessCLIAdapter(HeavyTaskAdapter):
             session_id=state.session_id,
             model_used=profile.model,
             thinking_level_used=profile.thinking_level,
-            metadata={"adapter": self.agent_type, "binary": binary},
+            metadata={
+                "adapter": self.agent_type, "binary": binary,
+                "artifact_error": state.extra.get("artifact_error"),
+            },
         )

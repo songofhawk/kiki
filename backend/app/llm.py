@@ -43,6 +43,7 @@ DECISION_SYSTEM_PROMPT_TEMPLATE = """你是一个智能意图分流与 Topic 判
   "topic_id": "Existing Topic ID if reuse, else null",
   "new_topic_title": "Short title if create, else null",
   "agent_type": "Explicitly requested agent ID (e.g. codex, claude_code, internal_agent, antigravity, deepseek_harness, zcode, kcode, qoder, workbuddy) if specified by user or continuing that agent's task, else null",
+  "artifact_requirement": "image" | "pdf" | "document" | "spreadsheet" | "presentation" | "file" | "none",
   "run_action": "new_run" | "steer" | "cancel" | "none",
   "target_run_id": "Active Run ID if run_action is steer or cancel, else null",
   "confidence": 0.0 - 1.0,
@@ -59,6 +60,9 @@ DECISION_SYSTEM_PROMPT_TEMPLATE = """你是一个智能意图分流与 Topic 判
 7. 若用户正在纠正执行引擎并要求完成/重跑任务（例如“不是，我是让你用豆包工作来生成图，你为什么用 Codex？”），**必须**判为 `path: "heavy"`、`topic_action: "reuse"`，并将 `agent_type` 设为**用户期望使用的目标引擎**，绝不能判为 `fast` 闲聊。
 8. 若用户消息带有承接/转折/备选语气（例如“那你先帮我发小红书吧”“那就换个方式”“改发到另一平台”“不然先做…”）或**省略了核心处理对象**（未说明要发布什么内容、修改什么文件，必须结合最近对话上下文才能理解），属于同一事项下的方案切换或延续，应优先 `reuse` 最近相关的活跃话题，切勿拆分为新的独立话题。
 9. **活跃后台任务补充/纠偏判定（极其重要）**：查看上方「当前进行中的后台任务」。若某话题正有 `queued`、`running` 或 `waiting_input` 的任务，而用户的新消息是在**补充细节、追加条件、纠正方向、补充上下文或调整该任务**（哪怕很简短或省略了主语，如“顺便加上单测”“配色改成浅色”“别忘了处理边界情况”），**必须** `reuse` 该任务所属话题，并设 `path: "heavy"`、`run_action: "steer"`、`target_run_id` 为对应活跃任务 ID，绝不要新建话题或另起独立并发任务。若用户明确要求停止/取消该运行中任务（如“先停一下”“算了取消吧”），设 `path: "fast"`、`topic_action: "reuse"`、`run_action: "cancel"`、`target_run_id` 为对应任务 ID。若用户只是询问进度/闲聊，设 `path: "fast"`、`run_action: "none"`。若无活跃任务或明确是完全独立的新任务，`path: "heavy"` 时 `run_action` 填 `"new_run"`，`path: "fast"` 时 `run_action` 填 `"none"`。
+10. 只有用户本次要求生成或导出可交付的新文件时才填写 artifact_requirement。
+明确同意或重跑此前的生成任务时，根据引用与近期上下文识别文件类型。
+聊天文字、检查旧文件、修改仓库代码和用于查看界面的截图填 "none"。
 """
 
 BACKTRACK_SYSTEM_PROMPT_TEMPLATE = """你是一个话题历史回溯整理助手。
@@ -185,7 +189,7 @@ KIKI_HEAVY_ACK_SYSTEM_PROMPT = """你是 Kiki，一只聪明、温暖、自然�
 2. 明确体现你听懂了主人的具体要求、补充或纠正，并告知正在后台处理或已同步继续推进，完成后会再汇报。
 3. 优先使用与用户相同的语言（默认中文），不要过度卖萌或啰嗦。
 4. 严禁提及内部系统术语（如 Heavy-Path / Fast-Path / SessionRun / internal_agent / steer / HITL 等）。
-5. 不要尝试直接替代后台任务输出长篇最终答案，也不要假装任务已经完成。
+5. 只确认已收到和安排的事项。工具是否已经调用、文件是否已生成，由执行后的结果汇报说明。
 """
 
 
@@ -1018,6 +1022,8 @@ class KikiLLMClient:
             err = " ".join(str(session_run.get("error_message") or "").split())
             if len(err) > 100:
                 err = err[:99] + "…"
+            if session_run.get("verification_status") == "unverified":
+                return f" [后台任务结果未验证({agent_type}): {err}]"
             return f" [后台任务执行失败({agent_type}): {err}]" if err else f" [后台任务执行失败({agent_type})]"
         if status == "cancelled":
             step_detail = " ".join(str(session_run.get("current_step") or "").split())
@@ -1275,6 +1281,23 @@ class KikiLLMClient:
                 },
             },
         }
+        questions["artifact_requirement"] = {
+            "type": "choice",
+            "instructions": (
+                "Identify a new file explicitly requested as a deliverable. Use recent context when the user "
+                "confirms or retries a prior generation request. Choose none for chat, repository edits, "
+                "reading existing files, and screenshots used only to inspect a UI."
+            ),
+            "criteria": {
+                "none": "No new file deliverable requested",
+                "image": "New raster image, illustration, or cover",
+                "pdf": "PDF file",
+                "document": "Text, Markdown, or word-processing document",
+                "spreadsheet": "Spreadsheet or CSV",
+                "presentation": "Slide deck",
+                "file": "Other explicitly requested file",
+            },
+        }
         if not forced_agent_type:
             agent_criteria: dict[str, str] = {
                 "none": "No specific agent explicitly requested",
@@ -1450,12 +1473,18 @@ class KikiLLMClient:
             else f"Jev ({used_model}) 判定: path={path_val}, topic={action_val}, run={run_action_val} (p={confidence:.2f})"
         )
 
+        artifact_choice = (answers.get("artifact_requirement") or {}).get("choice")
+        artifact_requirement = None
+        if isinstance(artifact_choice, str) and artifact_choice in questions["artifact_requirement"]["criteria"]:
+            artifact_requirement = artifact_choice
+
         return RouteDecision(
             path=path_val,
             topic_action=action_val,  # type: ignore[arg-type]
             topic_id=resolved_topic_id,
             new_topic_title=new_topic_title,
             agent_type=agent_type,
+            artifact_requirement=artifact_requirement,
             run_action=run_action_val,  # type: ignore[arg-type]
             target_run_id=target_run_id,
             confidence=round(confidence, 3),
@@ -1913,8 +1942,8 @@ class KikiLLMClient:
             )
         else:
             scenario_instruction = (
-                "系统已经为主人启动了后台任务，正在马上着手处理。"
-                "请简短回应主人：确认听懂了主人的需求并已经开始处理，完成后会第一时间告诉主人。"
+                "系统已经把主人的请求交给后台任务队列。"
+                "请简短确认收到具体要求、已安排处理，有结果后再汇报。"
             )
 
         system_instruction = KIKI_HEAVY_ACK_SYSTEM_PROMPT.format(

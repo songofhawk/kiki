@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import shlex
 import sqlite3
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Optional
 
 import httpx
 import pytest
+from PIL import Image
 
 from app.config import REPO_ROOT, Settings
 from app.db import Database
@@ -574,6 +578,89 @@ async def test_heavy_path_tools_artifacts_and_toast(tmp_path: Path):
         patch_res = await client.patch(f"/api/topics/{topic_id}", json={"unread": False})
         assert patch_res.status_code == 200
         assert patch_res.json()["unread"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["child_error", "invalid_image", "new_image"])
+async def test_image_generation_verifies_current_run_artifact(tmp_path: Path, outcome: str):
+    app, db, _bus, llm, db_path = _build_test_app(tmp_path)
+    topic = db.create_topic(title="封面图")
+    topic_dir = app.state.workspace_manager.ensure_topic_dir(topic["id"])
+    older_image = topic_dir / "artifacts" / "older_cover.png"
+    Image.new("RGB", (20, 10), "red").save(older_image)
+
+    llm.next_decision = RouteDecision(
+        path="heavy", topic_action="reuse", topic_id=topic["id"], artifact_requirement="image",
+        confidence=1, reasoning="用户确认重新生成封面",
+    )
+    claimed_success = "已调用 Codex 并成功生成新封面。"
+    if outcome == "child_error":
+        script = (
+            "import sys; print('x' * 5000); "
+            "print('Script error: image generation failed: http 401 Unauthorized: "
+            "Your IP is not authorized to make this request.', file=sys.stderr)"
+        )
+    elif outcome == "invalid_image":
+        script = (
+            "from pathlib import Path; import os; "
+            "(Path(os.environ['KIKI_RUN_ARTIFACTS_DIR']) / 'cover.png').write_text('not an image')"
+        )
+    else:
+        new_image = tmp_path / "test_source.png"
+        Image.new("RGB", (20, 10), "blue").save(new_image)
+        encoded = base64.b64encode(new_image.read_bytes()).decode()
+        script = (
+            "from pathlib import Path; import base64, os; "
+            f"(Path(os.environ['KIKI_RUN_ARTIFACTS_DIR']) / 'cover.png').write_bytes(base64.b64decode({encoded!r}))"
+        )
+    llm.agent_script = [
+        SimpleNamespace(
+            id="save_script", status="requires_action", output_text=None,
+            steps=[SimpleNamespace(
+                type="function_call", id="save", name="write_artifact",
+                arguments={"filename": "generate_cover.py", "content": "print('helper')", "file_type": "code"},
+            )],
+        ),
+        SimpleNamespace(
+            id="run_command", status="requires_action", output_text=None,
+            steps=[SimpleNamespace(
+                type="function_call", id="shell", name="run_shell",
+                arguments={"command": f"{shlex.quote(sys.executable)} -c {shlex.quote(script)}"},
+            )],
+        ),
+        SimpleNamespace(id="done", status="completed", steps=[], output_text=claimed_success),
+    ]
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/api/chat", json={"content": "是的，马上开工", "focus_topic_id": topic["id"]})
+        assert response.status_code == 200
+        run_id = response.json()["session_run"]["id"]
+        run = await _wait_for_run_status(client, run_id, {"completed", "failed"})
+        assert run["artifact_requirement"] == "image"
+        persisted = Database(db_path).get_session_run(run_id)
+        evidence = persisted["step_logs"][-1]["evidence"]
+        assert evidence["exit_code"] == 0
+        assert evidence["cwd"] == str(topic_dir)
+
+        replies = db.list_messages(topic_id=topic["id"])
+        final = next(message for message in replies if message["metadata"].get("source") == "heavy_agent")
+        if outcome == "new_image":
+            assert run["status"] == "completed"
+            assert run["verification_status"] == "verified"
+            artifact = next(item for item in run["artifacts"] if item["file_type"] == "image")
+            download = await client.get(f"/api/runs/{run_id}/artifacts/{artifact['id']}")
+            assert download.content == new_image.read_bytes()
+        else:
+            assert run["status"] == "failed"
+            assert final["content"] != claimed_success
+            assert "未核验到新生成的可用图片" in final["content"]
+            assert len(run["artifacts"]) == 1
+            if outcome == "child_error":
+                assert run["step_logs"][-1]["status"] == "failed"
+                assert "HTTP 401" in evidence["child_error"]
+                assert "HTTP 401" in final["content"]
+            else:
+                assert run["verification_status"] == "unverified"
 
 
 @pytest.mark.asyncio

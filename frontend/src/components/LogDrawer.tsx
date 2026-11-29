@@ -52,7 +52,9 @@ export const LogDrawer: React.FC<LogDrawerProps> = ({ run, rawLogs, onClose }) =
 
   if (!run) return null;
 
-  const badge = STATUS_BADGE[run.status] ?? STATUS_BADGE.running;
+  const badge = run.verification_status === 'unverified'
+    ? { label: '结果未验证', classes: 'bg-amber-500/20 text-amber-300 border border-amber-500/40' }
+    : STATUS_BADGE[run.status] ?? STATUS_BADGE.running;
   const combinedLogs = rawLogs.length > 0 ? rawLogs : run.raw_logs ?? [];
 
   const handleCopy = async () => {

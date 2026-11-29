@@ -429,7 +429,7 @@ class ComputerUseExecutor:
                 run_id,
                 filename,
                 frame.data,
-                "image",
+                "image/screenshot",
                 artifact_label or default_label,
             )
         return frame, artifact
