@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 ArtifactRequirement = Literal["image", "pdf", "document", "spreadsheet", "presentation", "file"]
@@ -321,8 +321,21 @@ class AppSettingsUpdateRequest(BaseModel):
     default_agent: Optional[str] = None
 
 
+class AttachmentItem(BaseModel):
+    id: str
+    filename: str
+    mime_type: str
+    file_type: str
+    size_bytes: int
+    is_image: bool = False
+    url: str
+    topic_id: Optional[str] = None
+    created_at: Optional[str] = None
+
+
 class ChatRequest(BaseModel):
-    content: str = Field(min_length=1)
+    content: str = ""
+    attachment_ids: list[str] = Field(default_factory=list)
     focus_topic_id: Optional[str] = None
     quoted_message_id: Optional[str] = None
     force_path: Optional[Literal["fast", "heavy"]] = None
@@ -330,6 +343,14 @@ class ChatRequest(BaseModel):
     agent_type: Optional[str] = None
     model: Optional[str] = None
     thinking_level: Optional[Literal["low", "medium", "high"]] = None
+
+    @model_validator(mode="after")
+    def _ensure_content_or_attachments(self) -> "ChatRequest":
+        if not self.content.strip() and not any(
+            isinstance(aid, str) and aid.strip() for aid in self.attachment_ids
+        ):
+            raise ValueError("消息内容和附件不能同时为空")
+        return self
 
 
 class ChatResponse(BaseModel):

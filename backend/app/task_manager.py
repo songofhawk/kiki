@@ -214,6 +214,7 @@ class TaskManager:
         model_override: Optional[str] = None,
         thinking_override: Optional[ThinkingLevel] = None,
         artifact_requirement: ArtifactRequirement | None = None,
+        attachments: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
         default_agent = (
             self.settings.default_heavy_agent if self.settings else "internal_agent"
@@ -253,6 +254,7 @@ class TaskManager:
                 agent_type=canonical_type,
                 model_override=model_override,
                 thinking_override=thinking_override,
+                attachments=list(attachments or []),
             )
         )
         self._tasks[run_id] = task
@@ -305,6 +307,7 @@ class TaskManager:
         message_id: str,
         content: str,
         artifact_requirement: ArtifactRequirement | None = None,
+        attachments: Optional[list[dict[str, Any]]] = None,
     ) -> Optional[dict[str, Any]]:
         """Queue a mid-run user follow-up message onto an active SessionRun."""
         run = self.db.get_session_run(run_id)
@@ -315,13 +318,18 @@ class TaskManager:
             return None
 
         cleaned = (content or "").strip()
-        if not cleaned:
+        att_list = list(attachments or [])
+        if not cleaned and not att_list:
             return self.event_bus.enrich_run(run)
 
         queue = self._steering_queues.setdefault(run_id, [])
-        queue.append({"message_id": message_id, "content": cleaned})
+        queue.append({"message_id": message_id, "content": cleaned, "attachments": att_list})
 
-        preview = " ".join(cleaned.split())
+        if cleaned:
+            preview = " ".join(cleaned.split())
+        else:
+            names = ", ".join(str(a.get("filename") or "附件") for a in att_list[:3])
+            preview = f"附带文件：{names}"
         if len(preview) > 80:
             preview = preview[:79] + "…"
         step_num = len(run.get("step_logs") or []) + 1
@@ -448,6 +456,7 @@ class TaskManager:
         agent_type: str = "internal_agent",
         model_override: Optional[str] = None,
         thinking_override: Optional[ThinkingLevel] = None,
+        attachments: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         adapter = self.adapter_registry.get(agent_type)
         try:
@@ -543,6 +552,7 @@ class TaskManager:
                 history=topic_history,
                 topic_summary=topic_summary,
                 core_memories=core_memories,
+                attachments=list(attachments or []),
                 kiki_workspace_root=resolved_ws.workspace_root,
                 topic_dir=resolved_ws.topic_dir,
                 shared_dir=resolved_ws.shared_dir,
@@ -851,12 +861,26 @@ class TaskManager:
             raise ValueError(
                 f"Trigger message {run['trigger_message_id']} not found for run {run_id}"
             )
+        from .attachments import to_attachment_metadata
+
+        meta = trigger_msg.get("metadata") if isinstance(trigger_msg.get("metadata"), dict) else {}
+        raw_atts = meta.get("attachments") if isinstance(meta.get("attachments"), list) else []
+        att_ids = [str(a["id"]) for a in raw_atts if isinstance(a, dict) and a.get("id")]
+        retry_attachments = (
+            [to_attachment_metadata(u, include_path=True) for u in self.db.list_uploads_by_ids(att_ids)]
+            if att_ids
+            else []
+        )
+        raw_content = str(trigger_msg.get("content") or "").strip()
+        if not raw_content and retry_attachments:
+            raw_content = "请查看并处理我发送的附件。"
         return self.enqueue_run(
             topic_id=run["topic_id"],
             trigger_message_id=run["trigger_message_id"],
-            user_content=str(trigger_msg.get("content") or ""),
+            user_content=raw_content,
             agent_type=run.get("agent_type"),
             artifact_requirement=run.get("artifact_requirement"),
+            attachments=retry_attachments,
         )
 
     async def cancel_run(self, run_id: str) -> Optional[dict[str, Any]]:

@@ -5,8 +5,10 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 import asyncio
 import hmac
+import shutil
 import signal
 import threading
+import uuid
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -16,6 +18,13 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from .adapters import AdapterRegistry, create_default_registry
 from .artifact_verification import infer_artifact_requirement
+from .attachments import (
+    MAX_UPLOAD_BYTES,
+    build_attachment_prompt_summary,
+    classify_upload,
+    sanitize_filename,
+    to_attachment_metadata,
+)
 from .auth import AuthManager, SESSION_COOKIE_NAME
 from .config import Settings, get_settings
 from .db import Database, SETTING_DEFAULT_AGENT
@@ -29,6 +38,7 @@ from .schemas import (
     AdapterInfoResponse,
     AppSettingsResponse,
     AppSettingsUpdateRequest,
+    AttachmentItem,
     AuthLoginRequest,
     AuthStatusResponse,
     BatchMessageTopicReassignRequest,
@@ -865,14 +875,129 @@ def create_app(
     # ------------------------------------------------------------------
     # Chat (Dual-Path Entry)
     # ------------------------------------------------------------------
+    @app.post("/api/uploads", response_model=AttachmentItem, status_code=201)
+    async def upload_attachment(
+        request: Request,
+        filename: Optional[str] = Query(default=None),
+        topic_id: Optional[str] = Query(default=None),
+    ) -> AttachmentItem:
+        raw_bytes = await request.body()
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="上传文件不能为空")
+        if len(raw_bytes) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="单个附件大小不能超过 50 MB")
+
+        raw_mime = request.headers.get("content-type", "")
+        safe_name = sanitize_filename(filename, mime_type=raw_mime, data=raw_bytes)
+        mime_type, file_type, _ = classify_upload(safe_name, raw_mime, raw_bytes)
+        upload_id = f"att-{uuid.uuid4().hex[:12]}"
+
+        resolved_topic_id: Optional[str] = None
+        if topic_id:
+            topic = database.get_topic(topic_id)
+            if topic is not None:
+                resolved_topic_id = topic["id"]
+                resolved_ws = workspace_manager.resolve_for_topic(
+                    topic["id"],
+                    topic_mounts=database.list_workspace_mounts(scope="topic", topic_id=topic["id"]),
+                    global_mounts=database.list_workspace_mounts(scope="global"),
+                    topic_workspace_dir=topic.get("workspace_dir"),
+                    ensure_dirs=True,
+                )
+                base_dir = resolved_ws.topic_files_dir
+            else:
+                workspace_manager.ensure_base_layout()
+                base_dir = workspace_manager.workspace_root / "uploads"
+        else:
+            workspace_manager.ensure_base_layout()
+            base_dir = workspace_manager.workspace_root / "uploads"
+
+        target_dir = (base_dir / upload_id).resolve()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target_path = (target_dir / safe_name).resolve()
+        target_path.write_bytes(raw_bytes)
+
+        row = database.create_upload(
+            upload_id=upload_id,
+            filename=safe_name,
+            mime_type=mime_type,
+            file_type=file_type,
+            size_bytes=len(raw_bytes),
+            storage_path=str(target_path),
+            topic_id=resolved_topic_id,
+        )
+        return AttachmentItem.model_validate(to_attachment_metadata(row))
+
+    @app.get("/api/uploads/{upload_id}")
+    async def get_uploaded_attachment(
+        upload_id: str,
+        download: bool = Query(default=False),
+    ) -> FileResponse:
+        row = database.get_upload(upload_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Attachment not found")
+
+        candidate = Path(str(row["storage_path"])).resolve()
+        allowed_roots = [workspace_manager.workspace_root.resolve()]
+        if row.get("topic_id"):
+            topic = database.get_topic(str(row["topic_id"]))
+            resolved_ws = workspace_manager.resolve_for_topic(
+                str(row["topic_id"]),
+                topic_mounts=database.list_workspace_mounts(scope="topic", topic_id=str(row["topic_id"])),
+                global_mounts=database.list_workspace_mounts(scope="global"),
+                topic_workspace_dir=topic.get("workspace_dir") if topic else None,
+                ensure_dirs=False,
+            )
+            for r in resolved_ws.allowed_roots:
+                if r not in allowed_roots:
+                    allowed_roots.append(r)
+
+        if not any(candidate == root or root in candidate.parents for root in allowed_roots):
+            raise HTTPException(status_code=403, detail="Attachment path outside workspace")
+        if not candidate.is_file():
+            raise HTTPException(status_code=404, detail="Attachment file missing on disk")
+
+        return FileResponse(
+            path=candidate,
+            media_type=row["mime_type"],
+            filename=row["filename"] if download else None,
+        )
+
     @app.post("/api/chat", response_model=ChatResponse)
     async def chat(req: ChatRequest) -> ChatResponse:
         dream_consolidator.notify_activity()
 
+        deduped_att_ids: list[str] = []
+        seen_att_ids: set[str] = set()
+        for raw_aid in req.attachment_ids:
+            aid = (raw_aid or "").strip()
+            if aid and aid not in seen_att_ids:
+                seen_att_ids.add(aid)
+                deduped_att_ids.append(aid)
+
+        upload_rows: list[dict[str, Any]] = []
+        if deduped_att_ids:
+            found_rows = database.list_uploads_by_ids(deduped_att_ids)
+            by_id = {r["id"]: r for r in found_rows}
+            for aid in deduped_att_ids:
+                row = by_id.get(aid)
+                if row is None or not Path(str(row["storage_path"])).is_file():
+                    raise HTTPException(status_code=404, detail=f"Attachment not found: {aid}")
+                upload_rows.append(row)
+
+        attachment_contexts = [
+            to_attachment_metadata(row, include_path=True) for row in upload_rows
+        ]
+
         quoted_msg: Optional[dict[str, Any]] = None
         quoted_topic_id: Optional[str] = None
         quoted_snapshot: Optional[dict[str, Any]] = None
-        effective_content = req.content
+        prompt_user_text = (
+            req.content
+            if req.content.strip()
+            else ("请结合引用消息查看并处理我发送的附件。" if req.quoted_message_id else "请查看并处理我发送的附件。")
+        )
+        effective_content = prompt_user_text
 
         if req.quoted_message_id:
             quoted_msg = database.get_message(req.quoted_message_id)
@@ -897,7 +1022,7 @@ def create_app(
                 "topic_title": quoted_topic["title"] if quoted_topic else None,
                 "created_at": quoted_msg.get("created_at"),
             }
-            effective_content = _build_quoted_prompt_content(req.content, quoted_msg)
+            effective_content = _build_quoted_prompt_content(prompt_user_text, quoted_msg)
 
         raw_req_agent = (req.agent_type or "").strip()
         explicit_auto = raw_req_agent.lower() == "auto"
@@ -920,10 +1045,44 @@ def create_app(
                 force_path=req.force_path,
                 force_agent_type=requested_agent,
                 default_agent_type=effective_default_agent,
+                attachments=attachment_contexts or None,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         dream_consolidator.notify_activity(topic_created=created)
+
+        if upload_rows:
+            resolved_ws = workspace_manager.resolve_for_topic(
+                topic["id"],
+                topic_mounts=database.list_workspace_mounts(scope="topic", topic_id=topic["id"]),
+                global_mounts=database.list_workspace_mounts(scope="global"),
+                topic_workspace_dir=topic.get("workspace_dir"),
+                ensure_dirs=True,
+            )
+            moved_rows: list[dict[str, Any]] = []
+            for row in upload_rows:
+                src_path = Path(str(row["storage_path"])).resolve()
+                dest_dir = (resolved_ws.topic_files_dir / row["id"]).resolve()
+                dest_path = (dest_dir / row["filename"]).resolve()
+                if src_path != dest_path and src_path.is_file():
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(src_path), str(dest_path))
+                    # Clean up empty staging directory if it was under workspace_root/uploads/
+                    try:
+                        if src_path.parent.name == row["id"] and not any(src_path.parent.iterdir()):
+                            src_path.parent.rmdir()
+                    except OSError:
+                        pass
+                updated_row = database.update_upload(
+                    row["id"],
+                    storage_path=str(dest_path),
+                    topic_id=topic["id"],
+                )
+                moved_rows.append(updated_row or row)
+            upload_rows = moved_rows
+            attachment_contexts = [
+                to_attachment_metadata(row, include_path=True) for row in upload_rows
+            ]
 
         user_meta: dict[str, Any] = {
             "path": decision.path,
@@ -935,12 +1094,18 @@ def create_app(
         if quoted_snapshot is not None:
             user_meta["quoted_message_id"] = quoted_snapshot["id"]
             user_meta["quoted_message"] = quoted_snapshot
+        if upload_rows:
+            user_meta["attachments"] = [
+                to_attachment_metadata(row, include_path=False) for row in upload_rows
+            ]
         user_msg = database.create_message(
             topic_id=topic["id"],
             role="user",
             content=req.content,
             metadata=user_meta,
         )
+        for row in upload_rows:
+            database.update_upload(row["id"], message_id=user_msg["id"])
         bus.publish("message_created", {"message": user_msg})
 
         assistant_msg: Optional[dict[str, Any]] = None
@@ -961,6 +1126,7 @@ def create_app(
                 topic=topic,
                 user_content=effective_content,
                 user_message_id=user_msg["id"],
+                attachments=attachment_contexts or None,
             )
         elif decision.path == "heavy" or decision.run_action == "steer":
             artifact_requirement = decision.artifact_requirement
@@ -1000,12 +1166,19 @@ def create_app(
                     or None
                 )
                 if was_waiting_input:
+                    resume_comment = effective_content
+                    if attachment_contexts:
+                        att_summary = build_attachment_prompt_summary(
+                            attachment_contexts, include_paths=True
+                        )
+                        if att_summary:
+                            resume_comment = f"{effective_content}\n\n[随附文件]\n{att_summary}"
                     try:
                         session_run = task_manager.resume_run(
                             run_id=active_run["id"],
                             decision="user_message",
                             approved=True,
-                            comment=effective_content,
+                            comment=resume_comment,
                             artifact_requirement=artifact_requirement,
                         )
                     except ValueError:
@@ -1016,6 +1189,7 @@ def create_app(
                         message_id=user_msg["id"],
                         content=effective_content,
                         artifact_requirement=artifact_requirement,
+                        attachments=attachment_contexts or None,
                     )
                 if session_run is not None:
                     steered_run_id = active_run["id"]
@@ -1041,6 +1215,7 @@ def create_app(
                         agent_type=steered_agent_type,
                         ack_kind="hitl_resume" if was_waiting_input else "steer",
                         run_context=ack_run_context,
+                        attachments=attachment_contexts or None,
                     )
 
             if steered_run_id is None:
@@ -1085,6 +1260,7 @@ def create_app(
                         model_override=req.model,
                         thinking_override=req.thinking_level,
                         artifact_requirement=artifact_requirement,
+                        attachments=attachment_contexts or None,
                     )
                 except KeyError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1099,12 +1275,14 @@ def create_app(
                     run_id=session_run["id"],
                     agent_type=session_run.get("agent_type"),
                     ack_kind="new_run",
+                    attachments=attachment_contexts or None,
                 )
         else:
             assistant_msg = fast_path.start_reply(
                 topic=topic,
                 user_content=effective_content,
                 user_message_id=user_msg["id"],
+                attachments=attachment_contexts or None,
             )
 
         refreshed_topic = database.get_topic(topic["id"]) or topic

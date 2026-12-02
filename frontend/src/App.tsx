@@ -3,12 +3,17 @@ import {
   ArrowLeft,
   Check,
   CornerUpLeft,
+  File as FileIcon,
+  FileCode2,
+  FileText,
   FolderInput,
   FolderOpen,
   GitBranchPlus,
+  Loader2,
   Lock,
   Menu,
   Monitor,
+  Paperclip,
   Pin,
   RotateCcw,
   Send,
@@ -36,6 +41,7 @@ import {
   sendChat,
   updateAppSettings,
   updateTopic,
+  uploadAttachment,
 } from './api';
 import type {
   AdapterInfo,
@@ -45,6 +51,7 @@ import type {
   HealthResponse,
   KikiStatus,
   Message,
+  MessageAttachment,
   QuotedMessageSnapshot,
   RawLogLine,
   ReassignTopicPayload,
@@ -70,6 +77,30 @@ type PathOption = 'auto' | 'fast' | 'heavy';
 
 const ALL_STREAM_KEY = '__all__';
 const MESSAGE_PAGE_SIZE = 40;
+
+interface PendingAttachment {
+  localId: string;
+  file: File;
+  filename: string;
+  sizeBytes: number;
+  isImage: boolean;
+  previewUrl: string | null;
+  status: 'uploading' | 'ready' | 'error';
+  uploaded?: MessageAttachment;
+  error?: string;
+}
+
+function formatUploadSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function getAttachmentKey(ids?: string[] | null): string {
+  if (!ids || ids.length === 0) return '';
+  return [...ids].sort().join(',');
+}
 
 interface StreamPageState {
   messages: Message[];
@@ -390,6 +421,8 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
   const [sseConnected, setSseConnected] = useState(false);
   const [pendingSendCount, setPendingSendCount] = useState(0);
   const [inputText, setInputText] = useState('');
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [quotedMessage, setQuotedMessage] = useState<Message | null>(null);
   const [pathOption] = useState<PathOption>('auto');
   const [showAllTopicTags, setShowAllTopicTags] = useState<boolean>(() => {
@@ -428,9 +461,17 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
   const [batchSplitTitle, setBatchSplitTitle] = useState('');
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingAttachmentsRef = useRef<PendingAttachment[]>([]);
+  pendingAttachmentsRef.current = pendingAttachments;
   const lastSelectedMsgIdRef = useRef<string | null>(null);
   const pendingOptimisticRef = useRef<
-    Array<{ tempId: string; content: string; focusTopicId: string | null }>
+    Array<{
+      tempId: string;
+      content: string;
+      attachmentKey: string;
+      focusTopicId: string | null;
+    }>
   >([]);
   const loadingInitialKeysRef = useRef<Set<string>>(new Set());
   const loadingOlderKeysRef = useRef<Set<string>>(new Set());
@@ -795,20 +836,30 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
       },
       onMessageCreated: ({ message }) => {
         if (message.role === 'user') {
+          const incomingAttKey = getAttachmentKey(
+            Array.isArray(message.metadata?.attachments)
+              ? message.metadata.attachments.map((a) => a.id)
+              : []
+          );
           let matchIdx = pendingOptimisticRef.current.findIndex(
             (item) =>
               item.content === message.content &&
+              item.attachmentKey === incomingAttKey &&
               item.focusTopicId === message.topic_id
           );
           if (matchIdx < 0) {
             matchIdx = pendingOptimisticRef.current.findIndex(
               (item) =>
-                item.content === message.content && item.focusTopicId === null
+                item.content === message.content &&
+                item.attachmentKey === incomingAttKey &&
+                item.focusTopicId === null
             );
           }
           if (matchIdx < 0) {
             matchIdx = pendingOptimisticRef.current.findIndex(
-              (item) => item.content === message.content
+              (item) =>
+                item.content === message.content &&
+                item.attachmentKey === incomingAttKey
             );
           }
           if (matchIdx >= 0) {
@@ -1334,10 +1385,166 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
     [savingDefaultAgent]
   );
 
+  useEffect(() => {
+    return () => {
+      for (const item of pendingAttachmentsRef.current) {
+        if (item.previewUrl) {
+          URL.revokeObjectURL(item.previewUrl);
+        }
+      }
+    };
+  }, []);
+
+  const uploadSinglePending = useCallback(
+    async (localId: string, file: File, filename: string) => {
+      try {
+        const uploaded = await uploadAttachment(file, {
+          topicId: focusTopicIdRef.current,
+          filename,
+        });
+        setPendingAttachments((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? { ...item, status: 'ready', uploaded, error: undefined }
+              : item
+          )
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '附件上传失败';
+        setPendingAttachments((prev) =>
+          prev.map((item) =>
+            item.localId === localId
+              ? { ...item, status: 'error', error: msg }
+              : item
+          )
+        );
+      }
+    },
+    []
+  );
+
+  const enqueueAttachmentFiles = useCallback(
+    (files: FileList | File[]) => {
+      const list = Array.from(files);
+      if (list.length === 0) return;
+      const added: PendingAttachment[] = list.map((file, idx) => {
+        const isImage =
+          file.type.startsWith('image/') ||
+          /\.(png|jpe?g|webp|gif|bmp|svg|heic|heif)$/i.test(file.name);
+        let filename = file.name;
+        if (!filename || filename === 'image.png' || filename === 'blob') {
+          const ext = file.type.split('/')[1]?.replace('jpeg', 'jpg') || (isImage ? 'png' : 'bin');
+          filename = isImage
+            ? `pasted-image-${Date.now()}-${idx + 1}.${ext}`
+            : `attachment-${Date.now()}-${idx + 1}.${ext}`;
+        }
+        const previewUrl = isImage ? URL.createObjectURL(file) : null;
+        return {
+          localId: `pending-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          file,
+          filename,
+          sizeBytes: file.size,
+          isImage,
+          previewUrl,
+          status: 'uploading',
+        };
+      });
+
+      setPendingAttachments((prev) => [...prev, ...added]);
+      for (const item of added) {
+        void uploadSinglePending(item.localId, item.file, item.filename);
+      }
+      window.setTimeout(() => {
+        textareaRef.current?.focus();
+      }, 0);
+    },
+    [uploadSinglePending]
+  );
+
+  const handleRemovePendingAttachment = useCallback((localId: string) => {
+    setPendingAttachments((prev) => {
+      const target = prev.find((item) => item.localId === localId);
+      if (target?.previewUrl) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      return prev.filter((item) => item.localId !== localId);
+    });
+  }, []);
+
+  const handleRetryPendingAttachment = useCallback(
+    (localId: string) => {
+      const target = pendingAttachmentsRef.current.find((item) => item.localId === localId);
+      if (!target) return;
+      setPendingAttachments((prev) =>
+        prev.map((item) =>
+          item.localId === localId
+            ? { ...item, status: 'uploading', error: undefined }
+            : item
+        )
+      );
+      void uploadSinglePending(target.localId, target.file, target.filename);
+    },
+    [uploadSinglePending]
+  );
+
+  const handleFileInputChange = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      if (e.target.files && e.target.files.length > 0) {
+        enqueueAttachmentFiles(e.target.files);
+      }
+      e.target.value = '';
+    },
+    [enqueueAttachmentFiles]
+  );
+
+  const handleTextareaPaste = useCallback(
+    (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+      const clipboard = e.clipboardData;
+      if (!clipboard) return;
+      const imageFiles: File[] = [];
+      if (clipboard.items && clipboard.items.length > 0) {
+        for (const item of Array.from(clipboard.items)) {
+          if (item.kind === 'file' && item.type.startsWith('image/')) {
+            const f = item.getAsFile();
+            if (f) imageFiles.push(f);
+          }
+        }
+      } else if (clipboard.files && clipboard.files.length > 0) {
+        for (const f of Array.from(clipboard.files)) {
+          if (f.type.startsWith('image/')) {
+            imageFiles.push(f);
+          }
+        }
+      }
+      if (imageFiles.length === 0) return;
+
+      const plainText = clipboard.getData('text/plain');
+      if (!plainText) {
+        e.preventDefault();
+      }
+      enqueueAttachmentFiles(imageFiles);
+    },
+    [enqueueAttachmentFiles]
+  );
+
   const handleSend = useCallback(
     async (overrideText?: string) => {
       const content = (overrideText ?? inputText).trim();
-      if (!content) return;
+      const currentAttachments = overrideText ? [] : pendingAttachmentsRef.current;
+      const hasUploading = currentAttachments.some((item) => item.status === 'uploading');
+      const readyAttachments = currentAttachments.filter(
+        (item): item is PendingAttachment & { uploaded: MessageAttachment } =>
+          item.status === 'ready' && Boolean(item.uploaded)
+      );
+      if (hasUploading) return;
+      if (!content && readyAttachments.length === 0) return;
+
+      const attachmentIds = readyAttachments.map((item) => item.uploaded.id);
+      const attachmentKey = getAttachmentKey(attachmentIds);
+      const optimisticAttachments: MessageAttachment[] = readyAttachments.map((item) => ({
+        ...item.uploaded,
+        url: item.previewUrl || item.uploaded.url,
+      }));
 
       const currentFocusTopicId = focusTopicId;
       const currentQuotedMessage = overrideText ? null : quotedMessage;
@@ -1368,6 +1575,9 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
       setErrorBanner(null);
       if (!overrideText) {
         setInputText('');
+        setPendingAttachments((prev) =>
+          prev.filter((item) => item.status === 'error')
+        );
         setQuotedMessage(null);
         setForceNewRun(false);
         if (textareaRef.current) {
@@ -1385,6 +1595,9 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
         metadata: {
           optimistic: true,
           routing: !effectiveTopicId,
+          ...(optimisticAttachments.length > 0
+            ? { attachments: optimisticAttachments }
+            : {}),
           ...(quotedSnapshot
             ? {
                 quoted_message_id: quotedSnapshot.id,
@@ -1397,6 +1610,7 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
       pendingOptimisticRef.current.push({
         tempId,
         content,
+        attachmentKey,
         focusTopicId: effectiveTopicId,
       });
       setStreamsByKey((prev) => {
@@ -1429,12 +1643,19 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
       try {
         const res = await sendChat({
           content,
+          attachment_ids: attachmentIds.length > 0 ? attachmentIds : undefined,
           focus_topic_id: currentFocusTopicId,
           quoted_message_id: currentQuotedMessage?.id ?? null,
           force_path: currentPathOption === 'auto' ? null : currentPathOption,
           force_new_run: currentForceNewRun || undefined,
           agent_type: currentAgentType === defaultAgentType ? null : currentAgentType,
         });
+
+        for (const item of readyAttachments) {
+          if (item.previewUrl) {
+            URL.revokeObjectURL(item.previewUrl);
+          }
+        }
 
         if (res.topic) {
           setTopics((prev) => upsertTopic(prev, res.topic));
@@ -1521,6 +1742,9 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
         );
         if (!overrideText) {
           setInputText((prev) => (prev.trim() ? prev : content));
+          if (readyAttachments.length > 0) {
+            setPendingAttachments((prev) => [...readyAttachments, ...prev]);
+          }
           if (currentQuotedMessage) {
             setQuotedMessage((prev) => prev ?? currentQuotedMessage);
           }
@@ -2253,13 +2477,40 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
                   </span>
                 )}
                 <span className="text-[11px] text-[#9A9187] hidden sm:inline">
-                  Enter 发送 · Shift + Enter 换行
+                  Enter 发送 · Shift + Enter 换行 · 支持粘贴图片/附件
                 </span>
               </div>
             </div>
 
             {/* Input Container */}
-            <div className="rounded-2xl bg-white border border-[#E4DDD2] focus-within:border-[#5B7A95] focus-within:ring-2 focus-within:ring-[#5B7A95]/15 shadow-sm transition-all overflow-hidden">
+            <div
+              onDragOver={(e) => {
+                if (e.dataTransfer?.types?.includes('Files')) {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'copy';
+                  setIsDraggingFiles(true);
+                }
+              }}
+              onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                  setIsDraggingFiles(false);
+                }
+              }}
+              onDrop={(e) => {
+                if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+                  e.preventDefault();
+                  setIsDraggingFiles(false);
+                  enqueueAttachmentFiles(e.dataTransfer.files);
+                } else {
+                  setIsDraggingFiles(false);
+                }
+              }}
+              className={`rounded-2xl bg-white border shadow-sm transition-all overflow-hidden ${
+                isDraggingFiles
+                  ? 'border-[#5B7A95] ring-2 ring-[#5B7A95]/25 bg-[#F7FAFC]'
+                  : 'border-[#E4DDD2] focus-within:border-[#5B7A95] focus-within:ring-2 focus-within:ring-[#5B7A95]/15'
+              }`}
+            >
               {activeRunInContext && (() => {
                 const runTopic = topicsById[activeRunInContext.topic_id];
                 const runTitle = runTopic?.title ?? '当前任务';
@@ -2337,7 +2588,128 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
                   </div>
                 );
               })()}
-              <div className="flex items-end gap-2 px-3.5 py-2.5">
+              {pendingAttachments.length > 0 && (
+                <div className="px-3.5 pt-2.5 pb-1.5 bg-[#FAF8F5] border-b border-[#EAE3D9] flex items-center gap-2 flex-wrap">
+                  {pendingAttachments.map((att) => {
+                    const isCode = /\.(py|ts|tsx|js|jsx|json|ya?ml|toml|sql|sh|html|css)$/i.test(
+                      att.filename
+                    );
+                    const isText = /\.(md|txt|csv|log|pdf|docx?|xlsx?|pptx?)$/i.test(
+                      att.filename
+                    );
+                    const FileBadgeIcon = isCode
+                      ? FileCode2
+                      : isText
+                        ? FileText
+                        : FileIcon;
+                    const sizeLabel = formatUploadSize(att.sizeBytes);
+                    return att.isImage && att.previewUrl ? (
+                      <div
+                        key={att.localId}
+                        className="group/att relative w-16 h-16 rounded-xl overflow-hidden border border-[#DED5C8] bg-white shrink-0"
+                        title={att.error || att.filename}
+                      >
+                        <img
+                          src={att.previewUrl}
+                          alt={att.filename}
+                          className="w-full h-full object-cover"
+                        />
+                        {att.status === 'uploading' && (
+                          <div className="absolute inset-0 bg-black/45 flex items-center justify-center">
+                            <Loader2 className="w-4 h-4 text-white animate-spin" />
+                          </div>
+                        )}
+                        {att.status === 'error' && (
+                          <button
+                            type="button"
+                            onClick={() => handleRetryPendingAttachment(att.localId)}
+                            title={att.error || '上传失败，点击重试'}
+                            className="absolute inset-0 bg-rose-900/75 text-white text-[10px] font-medium flex flex-col items-center justify-center gap-0.5 px-1"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>重试</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleRemovePendingAttachment(att.localId)}
+                          aria-label={`移除 ${att.filename}`}
+                          className="absolute top-1 right-1 w-4 h-4 rounded-full bg-[#262422]/80 hover:bg-[#262422] text-white flex items-center justify-center opacity-85 group-hover/att:opacity-100 transition-opacity"
+                        >
+                          <X className="w-2.5 h-2.5" />
+                        </button>
+                      </div>
+                    ) : (
+                      <div
+                        key={att.localId}
+                        title={att.error || att.filename}
+                        className={`inline-flex items-center gap-2 px-2.5 py-1.5 rounded-xl border text-xs max-w-[220px] ${
+                          att.status === 'error'
+                            ? 'bg-rose-50 border-rose-200 text-rose-700'
+                            : 'bg-white border-[#DED5C8] text-[#3A3530]'
+                        }`}
+                      >
+                        {att.status === 'uploading' ? (
+                          <Loader2 className="w-3.5 h-3.5 text-[#5B7A95] animate-spin shrink-0" />
+                        ) : (
+                          <FileBadgeIcon className="w-3.5 h-3.5 text-[#5B7A95] shrink-0" />
+                        )}
+                        <div className="min-w-0">
+                          <div className="truncate font-medium leading-tight">
+                            {att.filename}
+                          </div>
+                          <div className="text-[10px] text-[#8C8378] leading-tight">
+                            {att.status === 'error' ? '上传失败' : sizeLabel || '文件'}
+                          </div>
+                        </div>
+                        {att.status === 'error' && (
+                          <button
+                            type="button"
+                            onClick={() => handleRetryPendingAttachment(att.localId)}
+                            title="重新上传"
+                            className="p-0.5 rounded hover:bg-rose-100 shrink-0"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleRemovePendingAttachment(att.localId)}
+                          aria-label={`移除 ${att.filename}`}
+                          className="p-0.5 rounded-full text-[#8C8378] hover:text-[#262422] hover:bg-[#EFEAE2] shrink-0"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              <div
+                onClick={(e) => {
+                  const target = e.target as HTMLElement;
+                  if (!target.closest('button, a, input, select')) {
+                    textareaRef.current?.focus();
+                  }
+                }}
+                className="flex items-end gap-2 px-3 py-2 cursor-text"
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={handleFileInputChange}
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  title="上传附件或图片（支持直接粘贴截图 / 拖拽文件）"
+                  aria-label="上传附件"
+                  className="w-9 h-9 rounded-xl text-[#6F6860] hover:text-[#262422] hover:bg-[#F3EFE9] flex items-center justify-center shrink-0 transition-colors"
+                >
+                  <Paperclip className="w-4 h-4" />
+                </button>
                 <textarea
                   id="kiki-chat-input"
                   name="message"
@@ -2346,6 +2718,7 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
                   value={inputText}
                   onChange={handleTextareaChange}
                   onKeyDown={handleKeyDown}
+                  onPaste={handleTextareaPaste}
                   placeholder={
                     quotedMessage
                       ? `回复引用消息（自动归属至 #${(topicsById[quotedMessage.topic_id] ?? quotedMessage.topic)?.title ?? '原话题'}）...`
@@ -2357,12 +2730,16 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
                             ? '后台任务执行中，可随时补充说明或开启新话题...'
                             : '和 Kiki 聊点什么，或直接交办一个后台任务...'
                   }
-                  className="flex-1 resize-none bg-transparent text-sm text-[#262422] placeholder:text-[#A39A90] focus:outline-none max-h-40 leading-relaxed py-0.5"
+                  className="flex-1 resize-none bg-transparent text-sm text-[#262422] placeholder:text-[#A39A90] focus:outline-none min-h-[36px] max-h-40 leading-relaxed py-1.5"
                 />
 
                 <button
                   type="button"
-                  disabled={!inputText.trim()}
+                  disabled={
+                    pendingAttachments.some((item) => item.status === 'uploading') ||
+                    (!inputText.trim() &&
+                      !pendingAttachments.some((item) => item.status === 'ready'))
+                  }
                   onClick={() => handleSend()}
                   aria-label="发送消息"
                   className="w-9 h-9 rounded-xl bg-[#5B7A95] hover:bg-[#4B6882] text-white flex items-center justify-center shrink-0 transition-all active:scale-95 disabled:opacity-40 disabled:hover:bg-[#5B7A95]"

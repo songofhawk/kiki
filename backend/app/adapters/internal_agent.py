@@ -7,6 +7,7 @@ import json
 import math
 from typing import Any, Optional
 
+from ..attachments import build_multimodal_input
 from ..desktop.computer_use import (
     COMPUTER_USE_TOOL_DECLARATIONS,
     COMPUTER_USE_TOOL_NAMES,
@@ -397,10 +398,8 @@ class InternalAgentAdapter(HeavyTaskAdapter):
         )
 
         prompt_text = ctx.build_task_prompt()
-        if prompt_text != ctx.user_content:
-            input_data: Any = prompt_text
-        else:
-            input_data = f"当前话题：{ctx.topic_title}\n用户任务：{ctx.user_content}"
+        if prompt_text == ctx.user_content:
+            prompt_text = f"当前话题：{ctx.topic_title}\n用户任务：{ctx.user_content}"
         previous_interaction_id: Optional[str] = None
         final_text: str = ""
         completed_cleanly = False
@@ -413,9 +412,11 @@ class InternalAgentAdapter(HeavyTaskAdapter):
         hard_step_cap = max(200, cu_max_steps * 3)
         hitl_bonus_steps = 25
 
+        input_data: Any = prompt_text
         turn = 0
         while turn < step_budget:
             if turn == 0:
+                turn_attachments = list(ctx.attachments)
                 early_steers = ctx.drain_steering_messages()
                 if early_steers:
                     early_prompt = ctx.format_steering_prompt(early_steers)
@@ -424,6 +425,10 @@ class InternalAgentAdapter(HeavyTaskAdapter):
                         ctx.emit_event_log(
                             {"event": "steering_injected", "turn": 1, "count": len(early_steers)}
                         )
+                    for sm in early_steers:
+                        turn_attachments.extend(sm.get("attachments") or [])
+                if turn_attachments:
+                    input_data = build_multimodal_input(str(input_data), turn_attachments)
             turn += 1
             ctx.emit_event_log({"event": "llm_turn", "turn": turn})
             turn_kwargs: dict[str, Any] = {
@@ -461,7 +466,12 @@ class InternalAgentAdapter(HeavyTaskAdapter):
                         ctx.finish_step(steer_step["id"], status="success")
                         if turn >= step_budget:
                             step_budget = min(hard_step_cap, step_budget + 4)
-                        input_data = steering_prompt
+                        steer_attachments = [
+                            att
+                            for sm in late_steers
+                            for att in (sm.get("attachments") or [])
+                        ]
+                        input_data = build_multimodal_input(steering_prompt, steer_attachments)
                         continue
                 final_text = getattr(interaction, "output_text", None) or ""
                 completed_cleanly = True
@@ -659,7 +669,19 @@ class InternalAgentAdapter(HeavyTaskAdapter):
                     ctx.finish_step(steer_step["id"], status="success")
                     if turn >= step_budget - 1:
                         step_budget = min(hard_step_cap, step_budget + 4)
-                    function_results.append({"type": "text", "text": steering_prompt})
+                    mid_attachments = [
+                        att
+                        for sm in mid_steers
+                        for att in (sm.get("attachments") or [])
+                    ]
+                    if mid_attachments:
+                        mm = build_multimodal_input(steering_prompt, mid_attachments)
+                        if isinstance(mm, list):
+                            function_results.extend(mm)
+                        else:
+                            function_results.append({"type": "text", "text": mm})
+                    else:
+                        function_results.append({"type": "text", "text": steering_prompt})
 
             input_data = function_results
 

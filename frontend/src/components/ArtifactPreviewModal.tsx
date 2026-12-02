@@ -22,6 +22,7 @@ import type { Artifact } from '../types';
 export interface ArtifactPreviewItem {
   runId: string;
   artifact: Artifact;
+  url?: string;
 }
 
 export interface ArtifactPreviewModalProps {
@@ -176,7 +177,11 @@ export const ArtifactPreviewModal: React.FC<ArtifactPreviewModalProps> = ({
 
   const currentRunId = current?.runId ?? '';
   const currentArtifact = current?.artifact ?? null;
-  const currentUrl = currentArtifact ? getArtifactUrl(currentRunId, currentArtifact.id) : '';
+  const currentUrl =
+    current?.url || (currentArtifact ? getArtifactUrl(currentRunId, currentArtifact.id) : '');
+  const downloadUrl = currentUrl.startsWith('/api/')
+    ? `${currentUrl}${currentUrl.includes('?') ? '&' : '?'}download=true`
+    : currentUrl;
   const isImage = currentArtifact
     ? isImageArtifact(currentArtifact.file_type, currentArtifact.file_path)
     : false;
@@ -538,7 +543,7 @@ export const ArtifactPreviewModal: React.FC<ArtifactPreviewModalProps> = ({
           )}
 
           <a
-            href={`${currentUrl}?download=true`}
+            href={downloadUrl}
             download
             title="下载文件"
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#5B7A95] hover:bg-[#4B6882] text-white transition-colors"
@@ -626,7 +631,7 @@ export const ArtifactPreviewModal: React.FC<ArtifactPreviewModalProps> = ({
                   文件可能已移动或格式不受浏览器支持，可尝试下载到本地查看。
                 </p>
                 <a
-                  href={`${currentUrl}?download=true`}
+                  href={downloadUrl}
                   download
                   className="mt-4 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium bg-[#5B7A95] hover:bg-[#4B6882] text-white transition-colors"
                 >
@@ -692,7 +697,7 @@ export const ArtifactPreviewModal: React.FC<ArtifactPreviewModalProps> = ({
                   请点击下方按钮下载到本地应用查看。
                 </p>
                 <a
-                  href={`${currentUrl}?download=true`}
+                  href={downloadUrl}
                   download
                   className="mt-4 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium bg-[#5B7A95] hover:bg-[#4B6882] text-white transition-colors"
                 >

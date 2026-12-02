@@ -16,6 +16,11 @@ import httpx
 from google import genai
 from google.genai.types import HttpOptions, HttpRetryOptions
 
+from .attachments import (
+    build_attachment_prompt_summary,
+    build_multimodal_input,
+    extract_text_and_images_for_openai,
+)
 from .config import Settings
 from .schemas import BacktrackDecision, DreamConsolidationPlan, RouteDecision
 
@@ -63,6 +68,9 @@ DECISION_SYSTEM_PROMPT_TEMPLATE = """你是一个智能意图分流与 Topic 判
 10. 只有用户本次要求生成或导出可交付的新文件时才填写 artifact_requirement。
 明确同意或重跑此前的生成任务时，根据引用与近期上下文识别文件类型。
 聊天文字、检查旧文件、修改仓库代码和用于查看界面的截图填 "none"。
+11. 若用户随消息附带了图片或文件：
+   - 仅要求查看、识别、翻译、解释、总结所附图片或文本内容时，判为 `path: "fast"`（除非同时要求执行工具/写文件/改代码/发帖/跑脚本）。
+   - 若要求对附件做多步骤处理、编辑、转换、生成新产物或调用外部工具/浏览器发布，判为 `path: "heavy"`。
 """
 
 BACKTRACK_SYSTEM_PROMPT_TEMPLATE = """你是一个话题历史回溯整理助手。
@@ -761,8 +769,16 @@ class KikiLLMClient:
             messages = [{"role": "system", "content": system_instruction}]
 
         if isinstance(input_data, list):
+            pending_text_parts: list[str] = []
+            has_omitted_media = False
             for item in input_data:
                 if isinstance(item, dict) and item.get("type") == "function_result":
+                    if pending_text_parts or has_omitted_media:
+                        if has_omitted_media:
+                            pending_text_parts.append("[用户附带的图片/文档内容已省略；如需读取文本或处理文件，请直接操作本地工作区路径]")
+                        messages.append({"role": "user", "content": "\n\n".join(pending_text_parts)})
+                        pending_text_parts = []
+                        has_omitted_media = False
                     messages.append(
                         {
                             "role": "tool",
@@ -771,9 +787,17 @@ class KikiLLMClient:
                         }
                     )
                 elif isinstance(item, dict) and item.get("type") == "text":
-                    messages.append({"role": "user", "content": str(item.get("text") or "")})
+                    t = str(item.get("text") or "")
+                    if t:
+                        pending_text_parts.append(t)
+                elif isinstance(item, dict) and item.get("type") in ("image", "document"):
+                    has_omitted_media = True
                 else:
-                    messages.append({"role": "user", "content": json.dumps(item, ensure_ascii=False)})
+                    pending_text_parts.append(json.dumps(item, ensure_ascii=False))
+            if pending_text_parts or has_omitted_media:
+                if has_omitted_media:
+                    pending_text_parts.append("[用户附带的图片/文档内容已省略；如需读取文本或处理文件，请直接操作本地工作区路径]")
+                messages.append({"role": "user", "content": "\n\n".join(pending_text_parts)})
         else:
             messages.append({"role": "user", "content": str(input_data)})
 
@@ -882,17 +906,19 @@ class KikiLLMClient:
     async def _run_structured_json(
         self,
         *,
-        input_text: str,
+        input_text: str | list[dict[str, Any]],
         system_instruction: str,
         schema_cls: type[Any],
         call_label: str,
     ) -> tuple[Optional[Any], Optional[Exception]]:
         last_exc: Optional[Exception] = None
+        openai_input = extract_text_and_images_for_openai(input_text, allow_images=False)
+        openai_text = openai_input if isinstance(openai_input, str) else str(input_text)
 
         if self.settings.zhipu_configured and time.monotonic() >= self._zhipu_cooldown_until:
             try:
                 parsed = await self._run_zhipu_structured_json(
-                    input_text=input_text,
+                    input_text=openai_text,
                     system_instruction=system_instruction,
                     schema_cls=schema_cls,
                     timeout=12.0,
@@ -944,7 +970,7 @@ class KikiLLMClient:
                     self.deepseek_model,
                 )
                 parsed = await self._run_deepseek_structured_json(
-                    input_text=input_text,
+                    input_text=openai_text,
                     system_instruction=system_instruction,
                     schema_cls=schema_cls,
                 )
@@ -1099,7 +1125,16 @@ class KikiLLMClient:
                 if role == "user" and not run_note
                 else ""
             )
-            lines.append(f"- {prefix}{topic_tag}{role_label}: {content}{run_note}{steer_note}")
+            att_note = ""
+            if isinstance(meta, dict) and isinstance(meta.get("attachments"), list) and meta["attachments"]:
+                att_names = [
+                    str(a.get("filename") or "附件")
+                    for a in meta["attachments"]
+                    if isinstance(a, dict)
+                ]
+                if att_names:
+                    att_note = f" [附件: {', '.join(att_names[:5])}]"
+            lines.append(f"- {prefix}{topic_tag}{role_label}: {content}{att_note}{run_note}{steer_note}")
         return "\n".join(lines) if lines else "（无）"
 
     async def _jev_post_systemone(
@@ -1500,11 +1535,17 @@ class KikiLLMClient:
         forced_agent_type: Optional[str] = None,
         default_agent_type: Optional[str] = None,
         active_runs: Optional[list[dict[str, Any]]] = None,
+        attachments: Optional[list[dict[str, Any]]] = None,
     ) -> RouteDecision:
+        att_summary = build_attachment_prompt_summary(attachments, include_paths=False)
+        routed_text = content
+        if att_summary:
+            routed_text = f"{content}\n\n[随消息附带的文件]\n{att_summary}" if content.strip() else f"[用户仅发送了以下附件]\n{att_summary}"
+
         if self.settings.jev_configured and time.monotonic() >= self._jev_cooldown_until:
             try:
                 return await self._route_with_jev(
-                    content,
+                    routed_text,
                     active_topics,
                     recent_messages=recent_messages,
                     available_adapters=available_adapters,
@@ -1578,8 +1619,13 @@ class KikiLLMClient:
             recent_context_text=self._format_context_lines(recent_messages),
             agent_selection_rule=agent_selection_rule,
         )
+        router_input = (
+            build_multimodal_input(routed_text, attachments, include_text_excerpts=False)
+            if attachments
+            else routed_text
+        )
         parsed, last_exc = await self._run_structured_json(
-            input_text=content,
+            input_text=router_input,
             system_instruction=system_instruction,
             schema_cls=RouteDecision,
             call_label="Decision Model",
@@ -1728,7 +1774,7 @@ class KikiLLMClient:
         self,
         *,
         system_instruction: str,
-        prompt_input: str,
+        prompt_input: str | list[dict[str, Any]],
         thinking_level: str = "low",
         max_tokens: int = 4096,
         label: str = "Fast-Path",
@@ -1778,11 +1824,19 @@ class KikiLLMClient:
                     label,
                     self.zhipu_model,
                 )
+                zhipu_vision = any(
+                    tag in self.zhipu_model.lower()
+                    for tag in ("4v", "4.5v", "4.6v", "vision", "-vl")
+                )
+                zhipu_content = extract_text_and_images_for_openai(
+                    prompt_input,
+                    allow_images=zhipu_vision,
+                )
                 payload = {
                     "model": self.zhipu_model,
                     "messages": [
                         {"role": "system", "content": system_instruction},
-                        {"role": "user", "content": prompt_input},
+                        {"role": "user", "content": zhipu_content},
                     ],
                     "stream": True,
                     "max_tokens": max_tokens,
@@ -1814,11 +1868,15 @@ class KikiLLMClient:
                     label,
                     self.deepseek_model,
                 )
+                deepseek_content = extract_text_and_images_for_openai(
+                    prompt_input,
+                    allow_images=False,
+                )
                 payload = {
                     "model": self.deepseek_model,
                     "messages": [
                         {"role": "system", "content": system_instruction},
-                        {"role": "user", "content": prompt_input},
+                        {"role": "user", "content": deepseek_content},
                     ],
                     "stream": True,
                     "max_tokens": max_tokens,
@@ -1864,6 +1922,7 @@ class KikiLLMClient:
         topic_title: str,
         topic_summary: Optional[str] = None,
         core_memories: Optional[list[dict[str, Any]]] = None,
+        attachments: Optional[list[dict[str, Any]]] = None,
     ) -> AsyncIterator[str]:
         system_instruction = KIKI_FAST_SYSTEM_PROMPT.format(topic_title=topic_title)
         extra_sections: list[str] = []
@@ -1900,17 +1959,38 @@ class KikiLLMClient:
                 if role == "user" and not run_note
                 else ""
             )
-            if content_text or run_note or steer_note:
-                context_lines.append(f"{role_label}: {content_text}{run_note}{steer_note}")
+            meta = msg.get("metadata") if isinstance(msg.get("metadata"), dict) else {}
+            att_note = ""
+            if isinstance(meta.get("attachments"), list) and meta["attachments"]:
+                att_names = [
+                    str(a.get("filename") or "附件")
+                    for a in meta["attachments"]
+                    if isinstance(a, dict)
+                ]
+                if att_names:
+                    att_note = f" [附件: {', '.join(att_names[:5])}]"
+            if content_text or att_note or run_note or steer_note:
+                context_lines.append(f"{role_label}: {content_text}{att_note}{run_note}{steer_note}")
+
+        att_summary = build_attachment_prompt_summary(attachments, include_paths=False)
+        latest_user_text = content
+        if att_summary:
+            latest_user_text = (
+                f"{content}\n\n[随消息附带的附件]\n{att_summary}"
+                if content.strip()
+                else f"用户发送了以下附件：\n{att_summary}"
+            )
 
         if context_lines:
-            prompt_input = (
+            prompt_text = (
                 "以下是本话题最近的对话记录：\n"
                 + "\n".join(context_lines)
-                + f"\n\n用户最新消息：\n{content}"
+                + f"\n\n用户最新消息：\n{latest_user_text}"
             )
         else:
-            prompt_input = content
+            prompt_text = latest_user_text
+
+        prompt_input = build_multimodal_input(prompt_text, attachments) if attachments else prompt_text
 
         async for chunk in self._stream_text_with_failover(
             system_instruction=system_instruction,
@@ -1929,6 +2009,7 @@ class KikiLLMClient:
         *,
         ack_kind: str = "new_run",
         run_context: Optional[str] = None,
+        attachments: Optional[list[dict[str, Any]]] = None,
     ) -> AsyncIterator[str]:
         if ack_kind == "hitl_resume":
             scenario_instruction = (
@@ -1974,7 +2055,11 @@ class KikiLLMClient:
             parts.append("本话题近期对话：\n" + "\n".join(context_lines))
         if run_context and run_context.strip():
             parts.append(f"当前后台任务上下文：{run_context.strip()[:240]}")
-        parts.append(f"主人刚刚说：\n{content}")
+        att_summary = build_attachment_prompt_summary(attachments, include_paths=False)
+        if att_summary:
+            parts.append(f"主人刚刚说：\n{content}\n\n随附文件：\n{att_summary}")
+        else:
+            parts.append(f"主人刚刚说：\n{content}")
         prompt_input = "\n\n".join(parts)
 
         async for chunk in self._stream_text_with_failover(

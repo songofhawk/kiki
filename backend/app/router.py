@@ -72,6 +72,7 @@ class DecisionRouter:
         forced_agent_type: Optional[str] = None,
         default_agent_type: Optional[str] = None,
         active_runs: Optional[list[dict[str, Any]]] = None,
+        attachments: Optional[list[dict[str, Any]]] = None,
     ) -> RouteDecision:
         sig = inspect.signature(self.llm.route_message)
         has_varkw = any(
@@ -88,6 +89,8 @@ class DecisionRouter:
             kwargs["default_agent_type"] = default_agent_type
         if has_varkw or "active_runs" in sig.parameters:
             kwargs["active_runs"] = active_runs or []
+        if attachments and (has_varkw or "attachments" in sig.parameters):
+            kwargs["attachments"] = attachments
         return await self.llm.route_message(content, active_topics, **kwargs)
 
     async def _backtrack_general_messages(
@@ -179,6 +182,7 @@ class DecisionRouter:
         force_path: Optional[Literal["fast", "heavy"]] = None,
         force_agent_type: Optional[str] = None,
         default_agent_type: Optional[str] = None,
+        attachments: Optional[list[dict[str, Any]]] = None,
     ) -> tuple[RouteDecision, dict[str, Any], bool, list[dict[str, Any]]]:
         """Return (RouteDecision, resolved_topic_dict, topic_created, reassigned_messages)."""
         self._active_routes += 1
@@ -243,6 +247,7 @@ class DecisionRouter:
                     forced_agent_type=explicit_agent,
                     default_agent_type=preferred_default_agent,
                     active_runs=topic_active_runs,
+                    attachments=attachments,
                 )
                 resolved_agent = explicit_agent or (
                     self.adapter_registry.try_resolve_type(raw_decision.agent_type)
@@ -283,6 +288,7 @@ class DecisionRouter:
                 forced_agent_type=explicit_agent,
                 default_agent_type=preferred_default_agent,
                 active_runs=active_runs,
+                attachments=attachments,
             )
 
             # If router decided to steer/cancel an active run, align topic to that run's topic
@@ -409,6 +415,7 @@ class FastPathService:
         topic: dict[str, Any],
         user_content: str,
         user_message_id: str,
+        attachments: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
         """Create placeholder assistant message and spawn background streaming task."""
         topic_id = topic["id"]
@@ -440,6 +447,7 @@ class FastPathService:
                 core_memories=core_memories,
                 user_content=user_content,
                 history=history,
+                attachments=list(attachments or []),
             )
         )
         self._tasks.add(task)
@@ -455,6 +463,7 @@ class FastPathService:
         history: list[dict[str, str]],
         topic_summary: Optional[str] = None,
         core_memories: Optional[list[dict[str, Any]]] = None,
+        attachments: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         self.event_bus.publish_kiki_status("thinking", reason="Kiki 正在回复...")
         chunks: list[str] = []
@@ -469,6 +478,8 @@ class FastPathService:
                 extra_kwargs["topic_summary"] = topic_summary
             if has_varkw or "core_memories" in sig.parameters:
                 extra_kwargs["core_memories"] = core_memories
+            if attachments and (has_varkw or "attachments" in sig.parameters):
+                extra_kwargs["attachments"] = attachments
             async for delta in self.llm.stream_fast_reply(
                 content=user_content,
                 history=history,
@@ -529,6 +540,7 @@ class FastPathService:
         agent_type: Optional[str] = None,
         ack_kind: Literal["new_run", "steer", "hitl_resume"] = "new_run",
         run_context: Optional[str] = None,
+        attachments: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
         """Create placeholder assistant ack message and stream quick Heavy-Path feedback."""
         topic_id = topic["id"]
@@ -566,6 +578,7 @@ class FastPathService:
                 history=history,
                 ack_kind=ack_kind,
                 run_context=run_context,
+                attachments=list(attachments or []),
             )
         )
         self._tasks.add(task)
@@ -581,6 +594,7 @@ class FastPathService:
         history: list[dict[str, Any]],
         ack_kind: Literal["new_run", "steer", "hitl_resume"] = "new_run",
         run_context: Optional[str] = None,
+        attachments: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         self.event_bus.publish_kiki_status("thinking", reason="Kiki 正在回应...")
         chunks: list[str] = []
@@ -588,12 +602,20 @@ class FastPathService:
         try:
             stream_fn = getattr(self.llm, "stream_heavy_ack", None)
             if callable(stream_fn):
+                sig = inspect.signature(stream_fn)
+                has_varkw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                extra_kwargs: dict[str, Any] = {}
+                if attachments and (has_varkw or "attachments" in sig.parameters):
+                    extra_kwargs["attachments"] = attachments
                 async for delta in stream_fn(
                     content=user_content,
                     history=history,
                     topic_title=topic_title,
                     ack_kind=ack_kind,
                     run_context=run_context,
+                    **extra_kwargs,
                 ):
                     if not delta:
                         continue

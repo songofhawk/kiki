@@ -117,6 +117,21 @@ CREATE TABLE IF NOT EXISTS app_settings (
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
+-- 9. 用户上传附件表 (Uploads)
+CREATE TABLE IF NOT EXISTS uploads (
+    id TEXT PRIMARY KEY,
+    filename TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    file_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    storage_path TEXT NOT NULL,
+    topic_id TEXT,
+    message_id TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(topic_id) REFERENCES topics(id) ON DELETE SET NULL,
+    FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE SET NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_messages_topic_id ON messages(topic_id);
 CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
 CREATE INDEX IF NOT EXISTS idx_session_runs_topic_id ON session_runs(topic_id);
@@ -127,6 +142,8 @@ CREATE INDEX IF NOT EXISTS idx_artifacts_run_id ON artifacts(run_id);
 CREATE INDEX IF NOT EXISTS idx_workspace_mounts_scope_topic ON workspace_mounts(scope, topic_id);
 CREATE INDEX IF NOT EXISTS idx_memories_status_cat ON memories(status, category);
 CREATE INDEX IF NOT EXISTS idx_memories_updated_at ON memories(updated_at);
+CREATE INDEX IF NOT EXISTS idx_uploads_topic_id ON uploads(topic_id);
+CREATE INDEX IF NOT EXISTS idx_uploads_message_id ON uploads(message_id);
 """
 
 
@@ -999,6 +1016,107 @@ class Database:
             if not row:
                 return None
             return self._hydrate_message_row(conn, row)
+
+    # ------------------------------------------------------------------
+    # Uploads / Attachments
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _hydrate_upload_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "filename": row["filename"],
+            "mime_type": row["mime_type"],
+            "file_type": row["file_type"],
+            "size_bytes": int(row["size_bytes"] or 0),
+            "storage_path": row["storage_path"],
+            "topic_id": row["topic_id"],
+            "message_id": row["message_id"],
+            "created_at": row["created_at"],
+        }
+
+    def create_upload(
+        self,
+        *,
+        filename: str,
+        mime_type: str,
+        file_type: str,
+        size_bytes: int,
+        storage_path: str,
+        upload_id: Optional[str] = None,
+        topic_id: Optional[str] = None,
+        message_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        uid = upload_id or _new_id("att")
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO uploads (
+                    id, filename, mime_type, file_type, size_bytes,
+                    storage_path, topic_id, message_id, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    uid,
+                    filename,
+                    mime_type,
+                    file_type,
+                    int(size_bytes),
+                    storage_path,
+                    topic_id,
+                    message_id,
+                    now,
+                ),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM uploads WHERE id = ?", (uid,)).fetchone()
+            return self._hydrate_upload_row(row)
+
+    def get_upload(self, upload_id: str) -> Optional[dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM uploads WHERE id = ?", (upload_id,)).fetchone()
+            return self._hydrate_upload_row(row) if row else None
+
+    def list_uploads_by_ids(self, upload_ids: list[str]) -> list[dict[str, Any]]:
+        cleaned = [uid.strip() for uid in upload_ids if isinstance(uid, str) and uid.strip()]
+        if not cleaned:
+            return []
+        placeholders = ",".join("?" for _ in cleaned)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM uploads WHERE id IN ({placeholders})",
+                tuple(cleaned),
+            ).fetchall()
+            by_id = {row["id"]: self._hydrate_upload_row(row) for row in rows}
+            return [by_id[uid] for uid in cleaned if uid in by_id]
+
+    def update_upload(
+        self,
+        upload_id: str,
+        *,
+        storage_path: Optional[str] = None,
+        topic_id: Optional[str] = None,
+        message_id: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        with self._connect() as conn:
+            existing = conn.execute("SELECT * FROM uploads WHERE id = ?", (upload_id,)).fetchone()
+            if not existing:
+                return None
+            new_path = storage_path if storage_path is not None else existing["storage_path"]
+            new_topic = topic_id if topic_id is not None else existing["topic_id"]
+            new_msg = message_id if message_id is not None else existing["message_id"]
+            conn.execute(
+                """
+                UPDATE uploads
+                SET storage_path = ?, topic_id = ?, message_id = ?
+                WHERE id = ?
+                """,
+                (new_path, new_topic, new_msg, upload_id),
+            )
+            conn.commit()
+            row = conn.execute("SELECT * FROM uploads WHERE id = ?", (upload_id,)).fetchone()
+            return self._hydrate_upload_row(row) if row else None
 
     def list_messages_page(
         self,

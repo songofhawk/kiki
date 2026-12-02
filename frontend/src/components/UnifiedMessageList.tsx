@@ -4,6 +4,10 @@ import {
   Check,
   ChevronUp,
   CornerUpLeft,
+  Download,
+  File,
+  FileCode2,
+  FileText,
   GripVertical,
   Loader2,
   MessageCircle,
@@ -15,6 +19,7 @@ import {
 import type {
   AdapterInfo,
   Message,
+  MessageAttachment,
   QuotedMessageSnapshot,
   ReassignTopicPayload,
   ResumeRunPayload,
@@ -89,6 +94,43 @@ const STARTER_PROMPTS = [
     accent: 'text-[#B45309] bg-amber-50',
   },
 ];
+
+function formatAttachmentSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function getMessagePreviewLabel(msg: Message): string {
+  const text = msg.content.replace(/\s+/g, ' ').trim();
+  if (text) return text;
+  const atts = Array.isArray(msg.metadata?.attachments)
+    ? (msg.metadata.attachments as MessageAttachment[])
+    : [];
+  if (atts.length > 0) {
+    const hasImg = atts.some((a) => a.is_image || isImageArtifact(a.file_type, a.filename));
+    return atts.length === 1
+      ? `[${hasImg ? '图片' : '附件'}: ${atts[0].filename}]`
+      : `[${atts.length} 个附件]`;
+  }
+  return '（空消息）';
+}
+
+function attachmentToPreviewItem(att: MessageAttachment, msgId: string): ArtifactPreviewItem {
+  return {
+    runId: msgId,
+    url: att.url,
+    artifact: {
+      id: att.id,
+      run_id: msgId,
+      file_path: att.filename,
+      file_type: att.file_type || att.mime_type,
+      description: att.filename,
+      created_at: att.created_at ?? '',
+    },
+  };
+}
 
 function formatTime(ts?: string | null): string {
   if (!ts) return '';
@@ -659,8 +701,8 @@ export const UnifiedMessageList: React.FC<UnifiedMessageListProps> = ({
             e.dataTransfer.effectAllowed = 'move';
 
             // Use a compact floating pill as drag preview so it won't obscure sidebar topics
-            const previewText = msg.content.replace(/\s+/g, ' ').trim();
-            const label = `${isUser ? userProfile.name : 'Kiki'}：${previewText || '（空消息）'}`;
+            const previewText = getMessagePreviewLabel(msg);
+            const label = `${isUser ? userProfile.name : 'Kiki'}：${previewText}`;
             const ghost = document.createElement('div');
             ghost.textContent = label;
             Object.assign(ghost.style, {
@@ -849,6 +891,19 @@ export const UnifiedMessageList: React.FC<UnifiedMessageListProps> = ({
           }
 
           if (isUser) {
+            const msgAttachments: MessageAttachment[] = Array.isArray(msg.metadata?.attachments)
+              ? (msg.metadata.attachments as MessageAttachment[])
+              : [];
+            const imageAttachments = msgAttachments.filter(
+              (att) => att.is_image || isImageArtifact(att.file_type, att.filename)
+            );
+            const fileAttachments = msgAttachments.filter(
+              (att) => !(att.is_image || isImageArtifact(att.file_type, att.filename))
+            );
+            const imagePreviewItems = imageAttachments.map((att) =>
+              attachmentToPreviewItem(att, msg.id)
+            );
+
             return (
               <div
                 key={msg.id}
@@ -951,7 +1006,100 @@ export const UnifiedMessageList: React.FC<UnifiedMessageListProps> = ({
                       className="max-w-[85%] sm:max-w-[78%] rounded-2xl rounded-tr-sm bg-[#34312E] text-[#FAF8F5] px-4 py-3 text-sm leading-relaxed shadow-sm whitespace-pre-wrap break-words"
                     >
                       {renderQuotedBlock(true)}
-                      {msg.content}
+                      {imageAttachments.length > 0 && (
+                        <div
+                          className={`${msg.content.trim() || fileAttachments.length > 0 ? 'mb-2.5' : ''} grid gap-2 ${
+                            imageAttachments.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
+                          }`}
+                        >
+                          {imageAttachments.map((att, idx) => (
+                            <div
+                              key={att.id}
+                              className="rounded-xl overflow-hidden border border-white/15 bg-black/20"
+                            >
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  if (selectionMode) return;
+                                  e.stopPropagation();
+                                  onPreviewArtifact?.(imagePreviewItems, idx);
+                                }}
+                                title={`点击预览 ${att.filename}`}
+                                className="group/img relative block w-full cursor-zoom-in focus:outline-none"
+                              >
+                                <img
+                                  src={att.url}
+                                  alt={att.filename}
+                                  className="w-full max-h-64 object-contain bg-[#262422]"
+                                  loading="lazy"
+                                />
+                                <span className="pointer-events-none absolute bottom-1.5 right-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-black/70 text-[10px] font-medium text-[#FAF8F5] opacity-0 group-hover/img:opacity-100 transition-opacity">
+                                  <ZoomIn className="w-3 h-3" />
+                                  <span>预览</span>
+                                </span>
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {fileAttachments.length > 0 && (
+                        <div className={`${msg.content.trim() ? 'mb-2.5' : ''} flex flex-col gap-1.5`}>
+                          {fileAttachments.map((att) => {
+                            const isCode = att.file_type === 'code';
+                            const isDoc =
+                              att.file_type === 'text' ||
+                              att.file_type === 'pdf' ||
+                              att.file_type === 'document';
+                            const IconComp = isCode ? FileCode2 : isDoc ? FileText : File;
+                            const sizeLabel = formatAttachmentSize(att.size_bytes);
+                            const downloadHref = att.url.startsWith('/api/')
+                              ? `${att.url}?download=true`
+                              : att.url;
+                            return (
+                              <div
+                                key={att.id}
+                                className="flex items-center justify-between gap-2.5 rounded-xl bg-white/10 border border-white/15 px-3 py-2 text-xs"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    if (selectionMode) return;
+                                    e.stopPropagation();
+                                    onPreviewArtifact?.(
+                                      [attachmentToPreviewItem(att, msg.id)],
+                                      0
+                                    );
+                                  }}
+                                  title="点击预览文件"
+                                  className="flex items-center gap-2 min-w-0 text-left hover:opacity-90 transition-opacity"
+                                >
+                                  <IconComp className="w-4 h-4 text-[#A9C7DF] shrink-0" />
+                                  <div className="min-w-0">
+                                    <div className="truncate font-medium text-[#FAF8F5]">
+                                      {att.filename}
+                                    </div>
+                                    {sizeLabel && (
+                                      <div className="text-[10px] text-[#CFC7BD]">
+                                        {sizeLabel}
+                                      </div>
+                                    )}
+                                  </div>
+                                </button>
+                                <a
+                                  href={downloadHref}
+                                  download={att.filename}
+                                  onClick={(e) => e.stopPropagation()}
+                                  title="下载附件"
+                                  className="p-1.5 rounded-lg text-[#CFC7BD] hover:text-white hover:bg-white/10 transition-colors shrink-0"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                </a>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                      {msg.content ? msg.content : null}
                     </div>
                   </div>
 

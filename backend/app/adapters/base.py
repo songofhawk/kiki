@@ -148,6 +148,7 @@ class AdapterContext:
     history: list[dict[str, Any]] = field(default_factory=list)
     topic_summary: Optional[str] = None
     core_memories: list[dict[str, Any]] = field(default_factory=list)
+    attachments: list[dict[str, Any]] = field(default_factory=list)
     kiki_workspace_root: Optional[Path] = None
     topic_dir: Optional[Path] = None
     shared_dir: Optional[Path] = None
@@ -176,19 +177,27 @@ class AdapterContext:
     @staticmethod
     def format_steering_prompt(messages: list[dict[str, Any]]) -> str:
         """Format one or more mid-run user follow-up messages into a clear prompt block."""
-        cleaned = [
-            str(m.get("content") or "").strip()
-            for m in messages
-            if str(m.get("content") or "").strip()
-        ]
-        if not cleaned:
+        from ..attachments import build_attachment_prompt_summary
+
+        formatted_items: list[str] = []
+        for m in messages:
+            text = str(m.get("content") or "").strip()
+            atts = m.get("attachments") or []
+            att_block = build_attachment_prompt_summary(atts, include_paths=True)
+            if text and att_block:
+                formatted_items.append(f"{text}\n[随附文件]\n{att_block}")
+            elif text:
+                formatted_items.append(text)
+            elif att_block:
+                formatted_items.append(f"请查看并处理新随附的文件：\n{att_block}")
+        if not formatted_items:
             return ""
-        if len(cleaned) == 1:
+        if len(formatted_items) == 1:
             return (
                 "【用户在任务执行期间补充了以下新要求/说明，请结合当前进度将其一并纳入并完成，不要重复已完成的工作】\n"
-                f"{cleaned[0]}"
+                f"{formatted_items[0]}"
             )
-        bullets = "\n".join(f"{idx}. {text}" for idx, text in enumerate(cleaned, start=1))
+        bullets = "\n".join(f"{idx}. {text}" for idx, text in enumerate(formatted_items, start=1))
         return (
             "【用户在任务执行期间补充了以下新要求/说明，请结合当前进度将其一并纳入并完成，不要重复已完成的工作】\n"
             f"{bullets}"
@@ -237,10 +246,17 @@ class AdapterContext:
 
     def build_task_prompt(self, max_history: int = 14) -> str:
         """Build an execution prompt enriched with workspace context, core memories, and recent topic history."""
+        from ..attachments import build_attachment_prompt_summary
         from ..llm import KikiLLMClient
 
         ws_block = self.build_workspace_context_block()
         mem_block = KikiLLMClient.format_core_memories_block(self.core_memories)
+        att_summary = build_attachment_prompt_summary(self.attachments, include_paths=True)
+        att_block = (
+            "【用户本轮附带的输入文件（已保存在话题工作区，可直接读取或处理）】\n" + att_summary
+            if att_summary
+            else ""
+        )
 
         header_parts = [f"当前话题：{self.topic_title}"]
         if self.topic_summary and self.topic_summary.strip():
@@ -249,6 +265,8 @@ class AdapterContext:
             header_parts.append(mem_block)
         if ws_block:
             header_parts.append(ws_block)
+        if att_block:
+            header_parts.append(att_block)
 
         if not self.history:
             if len(header_parts) == 1:

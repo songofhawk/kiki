@@ -22,6 +22,7 @@ import type {
   MemoryItem,
   MemorySearchResponse,
   Message,
+  MessageAttachment,
   MessagePage,
   RawLogLine,
   ReassignTopicPayload,
@@ -243,6 +244,42 @@ export async function fetchMessagesPage(
 
 export async function fetchActiveRuns(): Promise<SessionRun[]> {
   return requestJson<SessionRun[]>('/runs?active_only=true');
+}
+
+export async function uploadAttachment(
+  file: File,
+  options?: { topicId?: string | null; filename?: string }
+): Promise<MessageAttachment> {
+  const params = new URLSearchParams();
+  const fname = options?.filename || file.name || 'attachment';
+  params.set('filename', fname);
+  if (options?.topicId) {
+    params.set('topic_id', options.topicId);
+  }
+  const res = await fetch(`${API_BASE}/uploads?${params.toString()}`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': file.type || 'application/octet-stream',
+    },
+    body: file,
+  });
+
+  if (!res.ok) {
+    if (res.status === 401) {
+      notifyUnauthorized();
+    }
+    let detail = `HTTP ${res.status}`;
+    try {
+      const data = await res.json();
+      detail = data?.detail || data?.message || detail;
+    } catch {
+      // ignore json parse error
+    }
+    throw new Error(detail);
+  }
+
+  return res.json() as Promise<MessageAttachment>;
 }
 
 export async function sendChat(payload: ChatRequest): Promise<ChatResponse> {

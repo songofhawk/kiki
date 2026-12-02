@@ -151,6 +151,18 @@ export interface SessionRun {
   hitl_request?: HitlRequest | null;
 }
 
+export interface MessageAttachment {
+  id: string;
+  filename: string;
+  mime_type: string;
+  file_type: string;
+  size_bytes: number;
+  is_image?: boolean;
+  url: string;
+  topic_id?: string | null;
+  created_at?: string | null;
+}
+
 export interface QuotedMessageSnapshot {
   id: string;
   role: MessageRole;
@@ -178,6 +190,7 @@ export interface MessageMetadata {
   streaming?: boolean;
   quoted_message_id?: string;
   quoted_message?: QuotedMessageSnapshot;
+  attachments?: MessageAttachment[];
   [key: string]: unknown;
 }
 
@@ -223,6 +236,7 @@ export interface AppSettings {
 
 export interface ChatRequest {
   content: string;
+  attachment_ids?: string[];
   focus_topic_id?: string | null;
   quoted_message_id?: string | null;
   force_path?: 'fast' | 'heavy' | null;
