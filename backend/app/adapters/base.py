@@ -156,7 +156,7 @@ class AdapterContext:
     extra_dirs: list[Path] = field(default_factory=list)
     rule_files: list[Path] = field(default_factory=list)
     max_steps: int = 10
-    timeout_sec: float = 7200.0
+    timeout_sec: float = 86400.0
     idle_timeout_sec: float = 900.0
     _hitl_handler: Optional[
         Callable[[str, list[dict[str, Any]]], Awaitable[dict[str, Any]]]
