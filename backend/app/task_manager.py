@@ -574,6 +574,8 @@ class TaskManager:
                 extra_dirs=list(resolved_ws.extra_dirs),
                 rule_files=rule_files,
                 max_steps=self.max_steps,
+                timeout_sec=float(self.settings.adapter_timeout_seconds) if self.settings else 7200.0,
+                idle_timeout_sec=float(self.settings.adapter_idle_timeout_seconds) if self.settings else 900.0,
                 _hitl_handler=lambda prompt, opts: self._await_hitl_decision(
                     run_id, topic_id, prompt, opts
                 ),

@@ -85,6 +85,8 @@ class Settings:
     desktop_default_fps: int = 4
     desktop_max_width: int = 1280
     agent_max_steps: int = 25
+    adapter_timeout_seconds: int = 7200
+    adapter_idle_timeout_seconds: int = 900
     computer_use_enabled: bool = True
     computer_use_max_steps: int = 80
     computer_use_screenshot_width: int = 1280
@@ -209,6 +211,8 @@ def load_settings() -> Settings:
     raw_computer_use_enabled = os.getenv("KIKI_COMPUTER_USE_ENABLED", "true").strip().lower()
     computer_use_enabled = raw_computer_use_enabled not in ("0", "false", "no", "off")
     agent_max_steps = _parse_int_env("KIKI_AGENT_MAX_STEPS", 25, 10, 100)
+    adapter_timeout_seconds = _parse_int_env("KIKI_ADAPTER_TIMEOUT_SECONDS", 7200, 0, 86400)
+    adapter_idle_timeout_seconds = _parse_int_env("KIKI_ADAPTER_IDLE_TIMEOUT_SECONDS", 900, 0, 86400)
     computer_use_max_steps = _parse_int_env("KIKI_COMPUTER_USE_MAX_STEPS", 80, 15, 200)
     computer_use_screenshot_width = _parse_int_env("KIKI_COMPUTER_USE_SCREENSHOT_WIDTH", 1280, 640, 1920)
     computer_use_screenshot_quality = _parse_int_env("KIKI_COMPUTER_USE_SCREENSHOT_QUALITY", 70, 35, 95)
@@ -263,6 +267,8 @@ def load_settings() -> Settings:
         desktop_default_fps=desktop_default_fps,
         desktop_max_width=desktop_max_width,
         agent_max_steps=agent_max_steps,
+        adapter_timeout_seconds=adapter_timeout_seconds,
+        adapter_idle_timeout_seconds=adapter_idle_timeout_seconds,
         computer_use_enabled=computer_use_enabled,
         computer_use_max_steps=computer_use_max_steps,
         computer_use_screenshot_width=computer_use_screenshot_width,

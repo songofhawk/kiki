@@ -156,7 +156,8 @@ class AdapterContext:
     extra_dirs: list[Path] = field(default_factory=list)
     rule_files: list[Path] = field(default_factory=list)
     max_steps: int = 10
-    timeout_sec: float = 600.0
+    timeout_sec: float = 7200.0
+    idle_timeout_sec: float = 900.0
     _hitl_handler: Optional[
         Callable[[str, list[dict[str, Any]]], Awaitable[dict[str, Any]]]
     ] = None
@@ -774,6 +775,8 @@ class SubprocessCLIAdapter(HeavyTaskAdapter):
                 "extra_dirs": [str(p) for p in ctx.extra_dirs],
                 "model": profile.model,
                 "thinking_level": profile.thinking_level,
+                "timeout_sec": ctx.timeout_sec,
+                "idle_timeout_sec": ctx.idle_timeout_sec,
             }
         )
         proc = await asyncio.create_subprocess_exec(
@@ -787,7 +790,15 @@ class SubprocessCLIAdapter(HeavyTaskAdapter):
         )
         self._active_procs[ctx.run_id] = proc
 
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        last_activity = started_at
+        max_total = ctx.timeout_sec if ctx.timeout_sec and ctx.timeout_sec > 0 else None
+        max_idle = ctx.idle_timeout_sec if ctx.idle_timeout_sec and ctx.idle_timeout_sec > 0 else None
+        timeout_reason: Optional[str] = None
+
         async def _iter_lines(stream: Optional[asyncio.StreamReader]) -> Any:
+            nonlocal last_activity
             if stream is None:
                 return
             buf = bytearray()
@@ -795,8 +806,10 @@ class SubprocessCLIAdapter(HeavyTaskAdapter):
                 chunk = await stream.read(65536)
                 if not chunk:
                     if buf:
+                        last_activity = loop.time()
                         yield bytes(buf).decode("utf-8", errors="replace").rstrip("\r\n")
                     break
+                last_activity = loop.time()
                 buf.extend(chunk)
                 while True:
                     nl = buf.find(b"\n")
@@ -814,20 +827,80 @@ class SubprocessCLIAdapter(HeavyTaskAdapter):
             async for line in _iter_lines(proc.stderr):
                 self.parse_stderr_line(line, state, ctx)
 
+        async def _watchdog() -> None:
+            nonlocal timeout_reason
+            while True:
+                now = loop.time()
+                waits: list[float] = []
+                if max_total is not None:
+                    rem_total = (started_at + max_total) - now
+                    if rem_total <= 0:
+                        timeout_reason = (
+                            f"{self.display_name} 总执行时间超过上限（>{int(max_total)}s）"
+                        )
+                        return
+                    waits.append(rem_total)
+                if max_idle is not None:
+                    rem_idle = (last_activity + max_idle) - now
+                    if rem_idle <= 0:
+                        timeout_reason = (
+                            f"{self.display_name} 长时间无输出响应（静默 >{int(max_idle)}s）"
+                        )
+                        return
+                    waits.append(rem_idle)
+                if not waits:
+                    return
+                await asyncio.sleep(min(waits))
+
+        run_task = asyncio.ensure_future(
+            asyncio.gather(_drain_stdout(), _drain_stderr(), proc.wait())
+        )
+        watchdog_task: Optional[asyncio.Task[None]] = (
+            asyncio.create_task(_watchdog())
+            if (max_total is not None or max_idle is not None)
+            else None
+        )
+
         try:
-            await asyncio.wait_for(
-                asyncio.gather(_drain_stdout(), _drain_stderr(), proc.wait()),
-                timeout=ctx.timeout_sec,
-            )
+            if watchdog_task is None:
+                await run_task
+            else:
+                done, _pending = await asyncio.wait(
+                    {run_task, watchdog_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if run_task in done:
+                    watchdog_task.cancel()
+                    try:
+                        await watchdog_task
+                    except asyncio.CancelledError:
+                        pass
+                    run_task.result()
+                else:
+                    await self._terminate_proc(proc)
+                    run_task.cancel()
+                    try:
+                        await run_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    raise TimeoutError(
+                        timeout_reason
+                        or f"{self.display_name} 执行超时"
+                    )
             return proc.returncode if proc.returncode is not None else 0
         except asyncio.CancelledError:
+            if watchdog_task is not None and not watchdog_task.done():
+                watchdog_task.cancel()
+            if not run_task.done():
+                run_task.cancel()
             await self._terminate_proc(proc)
+            for t in (watchdog_task, run_task):
+                if t is not None:
+                    try:
+                        await t
+                    except (asyncio.CancelledError, Exception):
+                        pass
             raise
-        except asyncio.TimeoutError:
-            await self._terminate_proc(proc)
-            raise TimeoutError(
-                f"{self.display_name} 执行超时（>{int(ctx.timeout_sec)}s）"
-            )
         finally:
             self._active_procs.pop(ctx.run_id, None)
 

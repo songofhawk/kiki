@@ -1140,6 +1140,120 @@ async def test_run_shell_uses_the_saved_script_path(tmp_path: Path):
     assert "NEW COVER" in output
 
 
+@pytest.mark.asyncio
+async def test_subprocess_adapter_activity_resets_idle_timeout(tmp_path: Path) -> None:
+    """Periodic stdout output keeps resetting idle_timeout_sec so long active runs succeed."""
+    from app.adapters.base import ExecutionProfile, StreamParseState, SubprocessCLIAdapter
+
+    class StreamingAdapter(SubprocessCLIAdapter):
+        agent_type = "streaming_test"
+        display_name = "Streaming Test"
+        vendor = "Test"
+        description = "Emits periodic output"
+        binary_candidates = (sys.executable,)
+
+        def build_command(self, binary: str, ctx: Any, profile: ExecutionProfile) -> list[str]:
+            code = (
+                "import json, time; "
+                "[ (print(json.dumps({'type': 'progress', 'i': i}), flush=True), time.sleep(0.12)) for i in range(4) ]; "
+                "print(json.dumps({'type': 'result', 'result': 'finished-long-task'}), flush=True)"
+            )
+            return [binary, "-c", code]
+
+    ctx = _make_context(tmp_path)
+    # Total runtime ~0.48s > idle_timeout_sec (0.25s), but each gap is ~0.12s < 0.25s
+    ctx.idle_timeout_sec = 0.25
+    ctx.timeout_sec = 5.0
+    adapter = StreamingAdapter()
+    state = StreamParseState()
+    profile = ExecutionProfile(model="test", thinking_level="low", reason="test")
+    rc = await adapter._run_process(
+        adapter.build_command(sys.executable, ctx, profile),
+        ctx,
+        profile,
+        state,
+    )
+    assert rc == 0
+    assert state.best_summary() == "finished-long-task"
+
+
+@pytest.mark.asyncio
+async def test_subprocess_adapter_idle_timeout_kills_silent_process(tmp_path: Path) -> None:
+    """A hung process with no stdout/stderr output triggers idle timeout."""
+    from app.adapters.base import ExecutionProfile, StreamParseState, SubprocessCLIAdapter
+
+    class SilentAdapter(SubprocessCLIAdapter):
+        agent_type = "silent_test"
+        display_name = "Silent Test"
+        vendor = "Test"
+        description = "Sleeps silently"
+        binary_candidates = (sys.executable,)
+
+        def build_command(self, binary: str, ctx: Any, profile: ExecutionProfile) -> list[str]:
+            return [binary, "-c", "import time; time.sleep(10)"]
+
+    ctx = _make_context(tmp_path)
+    ctx.idle_timeout_sec = 0.2
+    ctx.timeout_sec = 5.0
+    adapter = SilentAdapter()
+    state = StreamParseState()
+    profile = ExecutionProfile(model="test", thinking_level="low", reason="test")
+    with pytest.raises(TimeoutError, match="无输出响应"):
+        await adapter._run_process(
+            adapter.build_command(sys.executable, ctx, profile),
+            ctx,
+            profile,
+            state,
+        )
+
+
+@pytest.mark.asyncio
+async def test_subprocess_adapter_total_timeout_caps_runaway_process(tmp_path: Path) -> None:
+    """A runaway process that keeps printing still respects the total wall-clock cap."""
+    from app.adapters.base import ExecutionProfile, StreamParseState, SubprocessCLIAdapter
+
+    class RunawayAdapter(SubprocessCLIAdapter):
+        agent_type = "runaway_test"
+        display_name = "Runaway Test"
+        vendor = "Test"
+        description = "Prints forever"
+        binary_candidates = (sys.executable,)
+
+        def build_command(self, binary: str, ctx: Any, profile: ExecutionProfile) -> list[str]:
+            return [binary, "-c", "import time\nwhile True:\n    print('tick', flush=True)\n    time.sleep(0.05)"]
+
+    ctx = _make_context(tmp_path)
+    ctx.idle_timeout_sec = 5.0
+    ctx.timeout_sec = 0.25
+    adapter = RunawayAdapter()
+    state = StreamParseState()
+    profile = ExecutionProfile(model="test", thinking_level="low", reason="test")
+    with pytest.raises(TimeoutError, match="总执行时间超过上限"):
+        await adapter._run_process(
+            adapter.build_command(sys.executable, ctx, profile),
+            ctx,
+            profile,
+            state,
+        )
+
+
+def test_adapter_timeout_settings_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.config import load_settings
+
+    monkeypatch.setenv("KIKI_ADAPTER_TIMEOUT_SECONDS", "14400")
+    monkeypatch.setenv("KIKI_ADAPTER_IDLE_TIMEOUT_SECONDS", "1800")
+    cfg = load_settings()
+    assert cfg.adapter_timeout_seconds == 14400
+    assert cfg.adapter_idle_timeout_seconds == 1800
+
+    monkeypatch.setenv("KIKI_ADAPTER_TIMEOUT_SECONDS", "0")
+    monkeypatch.setenv("KIKI_ADAPTER_IDLE_TIMEOUT_SECONDS", "0")
+    cfg_unlimited = load_settings()
+    assert cfg_unlimited.adapter_timeout_seconds == 0
+    assert cfg_unlimited.adapter_idle_timeout_seconds == 0
+
+
+
 
 
 
