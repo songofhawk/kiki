@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import os
 import re
 import shlex
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from .artifact_verification import is_deliverable
 from .config import load_settings
@@ -16,6 +17,9 @@ from .schemas import ArtifactRequirement
 from .search import WebSearchService
 from .sse import EventBus
 from .workspace import ResolvedWorkspace
+
+if TYPE_CHECKING:
+    from .scheduler import TaskScheduler
 
 IGNORED_DIRS = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", "dist", "build"}
 
@@ -367,6 +371,127 @@ AGENT_TOOL_DECLARATIONS: list[dict[str, Any]] = [
             "required": ["reason"],
         },
     },
+    {
+        "type": "function",
+        "name": "create_scheduled_task",
+        "description": (
+            "Create a scheduled task (cron, fixed interval, or one-shot reminder/job) that Kiki will "
+            "automatically execute at the specified future time(s) using Heavy-Path agent execution."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Short Chinese task name (e.g. '每日 AI 新闻早报', '检查构建结果').",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "Self-contained instruction for Kiki to execute when the schedule triggers.",
+                },
+                "schedule_type": {
+                    "type": "string",
+                    "enum": ["cron", "interval", "once"],
+                    "description": "'cron' for recurring calendar schedules, 'interval' for fixed intervals, 'once' for one-shot tasks.",
+                },
+                "cron_expr": {
+                    "type": "string",
+                    "description": "Standard 5-field cron expression 'minute hour dom month dow' (e.g. '0 9 * * *' for daily 09:00, '0 9 * * 1-5' for weekdays). Required when schedule_type='cron'.",
+                },
+                "interval_seconds": {
+                    "type": "integer",
+                    "description": "Repeat interval in seconds (minimum 60). Required when schedule_type='interval'.",
+                },
+                "run_at": {
+                    "type": "string",
+                    "description": "ISO-8601 datetime string (e.g. '2026-12-03T18:00:00+08:00') for schedule_type='once'.",
+                },
+                "delay_seconds": {
+                    "type": "integer",
+                    "description": "Relative delay in seconds from now (e.g. 600 for 10 minutes later) for schedule_type='once'. Prefer this for relative requests like '10分钟后'.",
+                },
+                "timezone": {
+                    "type": "string",
+                    "description": "Optional IANA timezone (e.g. 'Asia/Shanghai'). Defaults to server local timezone.",
+                },
+                "agent_type": {
+                    "type": "string",
+                    "description": "Optional Heavy-Path agent ID (e.g. 'internal_agent', 'codex', 'claude_code'). Leave empty for default.",
+                },
+                "max_runs": {
+                    "type": "integer",
+                    "description": "Optional maximum number of executions before auto-completing.",
+                },
+                "bind_current_topic": {
+                    "type": "boolean",
+                    "description": "Whether to bind results to the current topic (default true; set false to auto-create a dedicated topic).",
+                },
+            },
+            "required": ["name", "prompt", "schedule_type"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "list_scheduled_tasks",
+        "description": "List Kiki's configured scheduled tasks (active, paused, or completed) with their IDs, rules, and next run times.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "include_completed": {
+                    "type": "boolean",
+                    "description": "Whether to include completed one-shot/finished tasks (default false).",
+                }
+            },
+        },
+    },
+    {
+        "type": "function",
+        "name": "update_scheduled_task",
+        "description": "Update an existing scheduled task by task_id (pause, resume, edit prompt, or change schedule).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "description": "Exact scheduled task ID (e.g. 'sched-...').",
+                },
+                "name": {"type": "string"},
+                "prompt": {"type": "string"},
+                "status": {
+                    "type": "string",
+                    "enum": ["active", "paused"],
+                    "description": "Set 'paused' to pause or 'active' to resume.",
+                },
+                "schedule_type": {
+                    "type": "string",
+                    "enum": ["cron", "interval", "once"],
+                },
+                "cron_expr": {"type": "string"},
+                "interval_seconds": {"type": "integer"},
+                "run_at": {"type": "string"},
+                "delay_seconds": {"type": "integer"},
+                "timezone": {"type": "string"},
+                "agent_type": {"type": "string"},
+                "max_runs": {"type": "integer"},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "delete_scheduled_task",
+        "description": "Permanently delete a scheduled task by task_id.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "description": "Exact scheduled task ID (e.g. 'sched-...').",
+                }
+            },
+            "required": ["task_id"],
+        },
+    },
 ]
 
 
@@ -381,12 +506,14 @@ class WorkspaceToolExecutor:
         event_bus: EventBus,
         search_service: Optional[WebSearchService] = None,
         extra_roots: Optional[list[Path]] = None,
+        scheduler: Optional[TaskScheduler] = None,
     ) -> None:
         self.workspace_root = workspace_root.resolve()
         self.artifacts_dir = artifacts_dir.resolve()
         self.db = db
         self.event_bus = event_bus
         self.search_service = search_service or WebSearchService(load_settings())
+        self.scheduler = scheduler
         roots: list[Path] = [self.workspace_root]
         if extra_roots:
             for r in extra_roots:
@@ -394,6 +521,9 @@ class WorkspaceToolExecutor:
                 if resolved not in roots:
                     roots.append(resolved)
         self.allowed_roots: list[Path] = roots
+
+    def set_scheduler(self, scheduler: Optional[TaskScheduler]) -> None:
+        self.scheduler = scheduler
 
     def for_workspace(self, resolved: ResolvedWorkspace) -> "WorkspaceToolExecutor":
         """Create a run-scoped executor bound to a resolved topic workspace."""
@@ -404,6 +534,7 @@ class WorkspaceToolExecutor:
             event_bus=self.event_bus,
             search_service=self.search_service,
             extra_roots=resolved.allowed_roots,
+            scheduler=self.scheduler,
         )
 
     def _resolve_safe_path(self, rel_path: str) -> Path:
@@ -728,6 +859,141 @@ class WorkspaceToolExecutor:
         self.event_bus.publish("memory_updated", {"action": "deleted", "memory_id": target["id"]})
         return f"已删除匹配记忆 ({target['id']}): {target['content']}"
 
+    @staticmethod
+    def _format_schedule_summary(task: dict[str, Any]) -> str:
+        from .scheduler import parse_iso_datetime, resolve_timezone
+
+        tz_name = task.get("timezone") or "Asia/Shanghai"
+        stype = task.get("schedule_type")
+        if stype == "cron":
+            rule = f"cron `{task.get('cron_expr')}` ({tz_name})"
+        elif stype == "interval":
+            sec = int(task.get("interval_seconds") or 0)
+            if sec % 3600 == 0:
+                rule = f"每 {sec // 3600} 小时"
+            elif sec % 60 == 0:
+                rule = f"每 {sec // 60} 分钟"
+            else:
+                rule = f"每 {sec} 秒"
+        else:
+            rule = f"一次性 ({tz_name})"
+
+        next_str = "无"
+        if task.get("next_run_at"):
+            try:
+                _, tz = resolve_timezone(tz_name)
+                dt_local = parse_iso_datetime(task["next_run_at"]).astimezone(tz)
+                next_str = dt_local.strftime("%Y-%m-%d %H:%M:%S %Z")
+            except Exception:
+                next_str = str(task["next_run_at"])
+
+        status_map = {"active": "启用中", "paused": "已暂停", "completed": "已完成"}
+        status_label = status_map.get(task.get("status", ""), str(task.get("status")))
+        topic_part = f"，话题: #{task['topic_title']}" if task.get("topic_title") else ""
+        return (
+            f"({task['id']}) {task['name']} [{status_label}] | 规则: {rule} | "
+            f"下次执行: {next_str} | 已执行 {task.get('run_count', 0)} 次{topic_part}"
+        )
+
+    def _require_scheduler(self) -> TaskScheduler:
+        if self.scheduler is None:
+            raise RuntimeError("定时任务调度器未初始化。")
+        return self.scheduler
+
+    def create_scheduled_task(
+        self,
+        *,
+        run_id: str,
+        name: str,
+        prompt: str,
+        schedule_type: str,
+        cron_expr: Optional[str] = None,
+        interval_seconds: Optional[int] = None,
+        run_at: Optional[str] = None,
+        delay_seconds: Optional[int] = None,
+        timezone_name: Optional[str] = None,
+        agent_type: Optional[str] = None,
+        max_runs: Optional[int] = None,
+        bind_current_topic: bool = True,
+    ) -> str:
+        scheduler = self._require_scheduler()
+        topic_id: Optional[str] = None
+        if bind_current_topic and run_id:
+            run = self.db.get_session_run(run_id)
+            if run and run.get("topic_id") and run["topic_id"] != "topic-general":
+                topic_id = run["topic_id"]
+        task = scheduler.create_task(
+            name=name,
+            prompt=prompt,
+            schedule_type=schedule_type,
+            cron_expr=cron_expr,
+            interval_seconds=int(interval_seconds) if interval_seconds is not None else None,
+            run_at=run_at,
+            delay_seconds=int(delay_seconds) if delay_seconds is not None else None,
+            timezone_name=timezone_name,
+            topic_id=topic_id,
+            agent_type=agent_type,
+            max_runs=int(max_runs) if max_runs is not None else None,
+        )
+        return f"已创建定时任务：{self._format_schedule_summary(task)}"
+
+    def list_scheduled_tasks(self, *, include_completed: bool = False) -> str:
+        scheduler = self._require_scheduler()
+        tasks = scheduler.list_tasks(include_completed=include_completed)
+        if not tasks:
+            return "当前没有配置任何定时任务。"
+        lines = [f"当前共有 {len(tasks)} 个定时任务："]
+        for t in tasks:
+            lines.append(f"- {self._format_schedule_summary(t)}")
+            lines.append(f"  指令: {t['prompt']}")
+        return "\n".join(lines)
+
+    def update_scheduled_task(self, *, task_id: str, arguments: dict[str, Any]) -> str:
+        scheduler = self._require_scheduler()
+        tid = (task_id or "").strip()
+        if not tid:
+            raise ValueError("update_scheduled_task 需要提供 task_id。")
+        kwargs: dict[str, Any] = {}
+        if "name" in arguments and arguments["name"] is not None:
+            kwargs["name"] = str(arguments["name"])
+        if "prompt" in arguments and arguments["prompt"] is not None:
+            kwargs["prompt"] = str(arguments["prompt"])
+        if "status" in arguments and arguments["status"] is not None:
+            kwargs["status"] = str(arguments["status"])
+        if "schedule_type" in arguments and arguments["schedule_type"] is not None:
+            kwargs["schedule_type"] = str(arguments["schedule_type"])
+        if "cron_expr" in arguments:
+            kwargs["cron_expr"] = arguments["cron_expr"]
+        if "interval_seconds" in arguments:
+            val = arguments["interval_seconds"]
+            kwargs["interval_seconds"] = int(val) if val is not None else None
+        if "run_at" in arguments:
+            kwargs["run_at"] = arguments["run_at"]
+        if "delay_seconds" in arguments and arguments["delay_seconds"] is not None:
+            kwargs["delay_seconds"] = int(arguments["delay_seconds"])
+        if "timezone" in arguments and arguments["timezone"] is not None:
+            kwargs["timezone_name"] = str(arguments["timezone"])
+        if "agent_type" in arguments:
+            kwargs["agent_type"] = arguments["agent_type"]
+        if "max_runs" in arguments:
+            val = arguments["max_runs"]
+            kwargs["max_runs"] = int(val) if val is not None else None
+
+        updated = scheduler.update_task(tid, **kwargs)
+        if updated is None:
+            return f"未找到定时任务 ID: {tid}"
+        return f"已更新定时任务：{self._format_schedule_summary(updated)}"
+
+    def delete_scheduled_task(self, *, task_id: str) -> str:
+        scheduler = self._require_scheduler()
+        tid = (task_id or "").strip()
+        if not tid:
+            raise ValueError("delete_scheduled_task 需要提供 task_id。")
+        ok = scheduler.delete_task(tid)
+        if not ok:
+            return f"未找到定时任务 ID: {tid}"
+        return f"已删除定时任务 ({tid})。"
+
     async def execute(
         self, run_id: str, name: str, arguments: dict[str, Any], *, step_id: int | None = None,
     ) -> tuple[str, bool]:
@@ -792,6 +1058,34 @@ class WorkspaceToolExecutor:
                 return self.forget_memory(
                     memory_id=arguments.get("memory_id"),
                     query=arguments.get("query"),
+                ), False
+            if name == "create_scheduled_task":
+                return self.create_scheduled_task(
+                    run_id=run_id,
+                    name=str(arguments.get("name", "")),
+                    prompt=str(arguments.get("prompt", "")),
+                    schedule_type=str(arguments.get("schedule_type", "")),
+                    cron_expr=arguments.get("cron_expr"),
+                    interval_seconds=arguments.get("interval_seconds"),
+                    run_at=arguments.get("run_at"),
+                    delay_seconds=arguments.get("delay_seconds"),
+                    timezone_name=arguments.get("timezone"),
+                    agent_type=arguments.get("agent_type"),
+                    max_runs=arguments.get("max_runs"),
+                    bind_current_topic=bool(arguments.get("bind_current_topic", True)),
+                ), False
+            if name == "list_scheduled_tasks":
+                return self.list_scheduled_tasks(
+                    include_completed=bool(arguments.get("include_completed", False)),
+                ), False
+            if name == "update_scheduled_task":
+                return self.update_scheduled_task(
+                    task_id=str(arguments.get("task_id", "")),
+                    arguments=arguments,
+                ), False
+            if name == "delete_scheduled_task":
+                return self.delete_scheduled_task(
+                    task_id=str(arguments.get("task_id", "")),
                 ), False
             return f"Unknown tool: {name}", True
         except Exception as exc:

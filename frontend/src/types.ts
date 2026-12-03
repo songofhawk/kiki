@@ -419,3 +419,59 @@ export interface MemoryConsolidateResult {
   memories_updated?: string[];
   memories_invalidated?: string[];
 }
+
+export type ScheduleType = 'cron' | 'interval' | 'once';
+export type ScheduledTaskStatus = 'active' | 'paused' | 'completed' | 'deleted';
+
+export interface ScheduledTask {
+  id: string;
+  name: string;
+  prompt: string;
+  topic_id?: string | null;
+  topic_title?: string | null;
+  agent_type?: string | null;
+  schedule_type: ScheduleType;
+  cron_expr?: string | null;
+  interval_seconds?: number | null;
+  run_at?: string | null;
+  timezone: string;
+  status: ScheduledTaskStatus;
+  max_runs?: number | null;
+  run_count: number;
+  last_run_at?: string | null;
+  last_run_id?: string | null;
+  last_run_status?: string | null;
+  last_error?: string | null;
+  next_run_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ScheduledTaskCreatePayload {
+  name: string;
+  prompt: string;
+  schedule_type: ScheduleType;
+  cron_expr?: string | null;
+  interval_seconds?: number | null;
+  run_at?: string | null;
+  delay_seconds?: number | null;
+  timezone?: string | null;
+  topic_id?: string | null;
+  agent_type?: string | null;
+  max_runs?: number | null;
+}
+
+export interface ScheduledTaskUpdatePayload {
+  name?: string;
+  prompt?: string;
+  schedule_type?: ScheduleType;
+  cron_expr?: string | null;
+  interval_seconds?: number | null;
+  run_at?: string | null;
+  delay_seconds?: number | null;
+  timezone?: string | null;
+  topic_id?: string | null;
+  agent_type?: string | null;
+  status?: 'active' | 'paused';
+  max_runs?: number | null;
+}

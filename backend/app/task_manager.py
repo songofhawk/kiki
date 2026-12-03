@@ -389,6 +389,20 @@ class TaskManager:
         self.event_bus.publish("run_updated", {"run": enriched})
         return enriched
 
+    def _sync_scheduled_task_status(
+        self,
+        run_id: str,
+        *,
+        run_status: str,
+        error_message: Optional[str] = None,
+    ) -> None:
+        sync_fn = getattr(self.db, "sync_scheduled_task_run_status", None)
+        if not callable(sync_fn):
+            return
+        updated_task = sync_fn(run_id, run_status=run_status, error_message=error_message)
+        if updated_task:
+            self.event_bus.publish("scheduled_task_updated", {"action": "updated", "task": updated_task})
+
     async def _await_hitl_decision(
         self,
         run_id: str,
@@ -611,12 +625,14 @@ class TaskManager:
             self.event_bus.clear_hitl_request(run_id)
             if max_steps_reached:
                 limit_label = f"（{step_budget} 步）" if step_budget else ""
+                err_text = verification_error or f"已达到最大执行步数上限{limit_label}，任务尚未完全收敛"
                 self.db.update_session_run(
                     run_id,
                     status="failed",
                     current_step=f"已达最大步数上限{limit_label}",
-                    error_message=verification_error or f"已达到最大执行步数上限{limit_label}，任务尚未完全收敛",
+                    error_message=err_text,
                 )
+                self._sync_scheduled_task_status(run_id, run_status="failed", error_message=err_text)
                 completion_event = "run_max_steps_reached"
             elif verification_error:
                 self.db.update_session_run(
@@ -626,6 +642,7 @@ class TaskManager:
                     error_message=verification_error,
                     verification_status=verification_status,
                 )
+                self._sync_scheduled_task_status(run_id, run_status="failed", error_message=verification_error)
                 completion_event = "run_result_unverified" if verification_status == "unverified" else "run_failed"
             else:
                 self.db.update_session_run(
@@ -634,6 +651,7 @@ class TaskManager:
                     current_step="任务已完成",
                     verification_status=verification_status,
                 )
+                self._sync_scheduled_task_status(run_id, run_status="completed", error_message=None)
                 completion_event = "run_completed"
             self._publish_run_update(run_id)
 
@@ -723,6 +741,11 @@ class TaskManager:
                 current_step=cancel_step,
                 error_message=cancel_step if is_shutdown else None,
             )
+            self._sync_scheduled_task_status(
+                run_id,
+                run_status="cancelled",
+                error_message=cancel_step if is_shutdown else None,
+            )
             self._publish_run_update(run_id)
             self.event_bus.append_raw_log(
                 run_id,
@@ -750,6 +773,7 @@ class TaskManager:
                 current_step="任务执行失败",
                 error_message=err_msg,
             )
+            self._sync_scheduled_task_status(run_id, run_status="failed", error_message=err_msg)
             self._publish_run_update(run_id)
             self.event_bus.append_raw_log(
                 run_id,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import json
 import math
 from typing import Any, Optional
@@ -14,6 +15,7 @@ from ..desktop.computer_use import (
     ComputerUseExecutor,
 )
 from ..llm import KikiLLMClient, parse_retry_after_seconds
+from ..scheduler import get_local_timezone_name, resolve_timezone
 from ..tools import AGENT_TOOL_DECLARATIONS
 from .base import (
     AdapterContext,
@@ -25,10 +27,11 @@ from .base import (
 )
 
 AGENT_SYSTEM_PROMPT = """你是 Kiki 的后台重型执行引擎 (internal_agent)。
-你可以使用工作区、长期记忆、联网与桌面 ComputerUse 工具（list_files, read_file, write_artifact, run_shell, recall_memory, save_memory, forget_memory, web_search, fetch_webpage, computer_ui_tree, computer_screenshot, computer_action, request_human_approval, request_desktop_takeover）来完成用户的复杂任务。
+你可以使用工作区、长期记忆、定时任务、联网与桌面 ComputerUse 工具（list_files, read_file, write_artifact, run_shell, recall_memory, save_memory, forget_memory, create_scheduled_task, list_scheduled_tasks, update_scheduled_task, delete_scheduled_task, web_search, fetch_webpage, computer_ui_tree, computer_screenshot, computer_action, request_human_approval, request_desktop_takeover）来完成用户的复杂任务。
 
 执行规范：
 1. 先探索再操作，合理调用工具获取真实信息；需要回忆之前其他话题的讨论、偏好或项目背景时，优先调用 `recall_memory`；若用户明确要求记住或忘掉某条偏好/事实时，调用 `save_memory` / `forget_memory`；需要最新资讯、文档或外部资料时，优先调用 `web_search` 与 `fetch_webpage`。
+   - **定时任务管理**：当用户要求设置定时执行、周期性任务或未来提醒时，调用 `create_scheduled_task`（相对时间如“10分钟后”优先用 `schedule_type="once"` + `delay_seconds`；固定时刻/周期用 `schedule_type="cron"` + 标准 5 位 cron 如每天早 9 点 `"0 9 * * *"`，工作日 `"0 9 * * 1-5"`；固定频率用 `schedule_type="interval"` + `interval_seconds`）。`prompt` 字段应写成到期时 Kiki 可独立执行的清晰指令。查看/修改/暂停/删除已有定时任务时，先调用 `list_scheduled_tasks` 获取 `task_id`，再调用 `update_scheduled_task` 或 `delete_scheduled_task`。
 2. 若需要产出报告、分析文档或代码，使用 `write_artifact` 保存为产物文件。执行刚写的脚本时，使用该工具返回的 Shell path。
 3. 若任务涉及高风险操作、破坏性变更或需要用户明确拍板确认，必须调用 `request_human_approval` 挂起等待用户决策。
 4. 若任务遇到必须人工在服务器桌面亲自操作的场景（如登录/二步验证、图形验证码、滑块校验、OAuth 授权、桌面软件弹窗或系统权限确认），必须立即调用 `request_desktop_takeover` 挂起并交由主人接管服务器桌面（切勿尝试绕过验证码），待主人处理完成后继续执行。
@@ -91,6 +94,15 @@ def _step_label_for_tool(tool_name: str, args: dict[str, Any]) -> str:
         return "正在记录长期记忆..."
     if tool_name == "forget_memory":
         return "正在清理指定记忆..."
+    if tool_name == "create_scheduled_task":
+        tname = str(args.get("name", "")).strip()
+        return f"正在创建定时任务「{tname or '未命名'}」..."
+    if tool_name == "list_scheduled_tasks":
+        return "正在查看定时任务列表..."
+    if tool_name == "update_scheduled_task":
+        return f"正在更新定时任务 {args.get('task_id', '')}..."
+    if tool_name == "delete_scheduled_task":
+        return f"正在删除定时任务 {args.get('task_id', '')}..."
     if tool_name == "computer_ui_tree":
         app_hint = str(args.get("app_name") or "").strip()
         return f"正在读取 {app_hint or '当前窗口'} 的 A11y 界面语义树..."
@@ -412,6 +424,13 @@ class InternalAgentAdapter(HeavyTaskAdapter):
         hard_step_cap = max(200, cu_max_steps * 3)
         hitl_bonus_steps = 25
 
+        tz_name, tz_info = resolve_timezone(get_local_timezone_name())
+        now_local_str = datetime.now(tz_info).strftime("%Y-%m-%d %H:%M:%S %Z (%A)")
+        system_instruction = (
+            f"{AGENT_SYSTEM_PROMPT}\n"
+            f"当前本机时间：{now_local_str}（时区：{tz_name}）。"
+        )
+
         input_data: Any = prompt_text
         turn = 0
         while turn < step_budget:
@@ -434,7 +453,7 @@ class InternalAgentAdapter(HeavyTaskAdapter):
             turn_kwargs: dict[str, Any] = {
                 "input_data": input_data,
                 "tools": active_tools,
-                "system_instruction": AGENT_SYSTEM_PROMPT,
+                "system_instruction": system_instruction,
                 "previous_interaction_id": previous_interaction_id,
                 "thinking_level": profile.thinking_level,
             }

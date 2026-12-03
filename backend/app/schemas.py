@@ -437,3 +437,61 @@ class MemorySearchResponse(BaseModel):
     query: str
     memories: list[MemoryItem] = Field(default_factory=list)
     history: list[HistorySearchHit] = Field(default_factory=list)
+
+
+class ScheduledTaskItem(BaseModel):
+    id: str
+    name: str
+    prompt: str
+    topic_id: Optional[str] = None
+    topic_title: Optional[str] = None
+    agent_type: Optional[str] = None
+    schedule_type: Literal["cron", "interval", "once"]
+    cron_expr: Optional[str] = None
+    interval_seconds: Optional[int] = None
+    run_at: Optional[str] = None
+    timezone: str = "Asia/Shanghai"
+    status: Literal["active", "paused", "completed", "deleted"] = "active"
+    max_runs: Optional[int] = None
+    run_count: int = 0
+    last_run_at: Optional[str] = None
+    last_run_id: Optional[str] = None
+    last_run_status: Optional[str] = None
+    last_error: Optional[str] = None
+    next_run_at: Optional[str] = None
+    created_at: str
+    updated_at: str
+
+
+class ScheduledTaskCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    prompt: str = Field(min_length=1, max_length=4000)
+    schedule_type: Literal["cron", "interval", "once"]
+    cron_expr: Optional[str] = None
+    interval_seconds: Optional[int] = Field(default=None, ge=60)
+    run_at: Optional[str] = None
+    delay_seconds: Optional[int] = Field(default=None, ge=1)
+    timezone: Optional[str] = None
+    topic_id: Optional[str] = None
+    agent_type: Optional[str] = None
+    max_runs: Optional[int] = Field(default=None, ge=1)
+
+
+class ScheduledTaskUpdateRequest(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    prompt: Optional[str] = Field(default=None, min_length=1, max_length=4000)
+    schedule_type: Optional[Literal["cron", "interval", "once"]] = None
+    cron_expr: Optional[str] = None
+    interval_seconds: Optional[int] = Field(default=None, ge=60)
+    run_at: Optional[str] = None
+    delay_seconds: Optional[int] = Field(default=None, ge=1)
+    timezone: Optional[str] = None
+    topic_id: Optional[str] = None
+    agent_type: Optional[str] = None
+    status: Optional[Literal["active", "paused"]] = None
+    max_runs: Optional[int] = Field(default=None, ge=1)
+
+
+class ScheduledTaskTriggerResponse(BaseModel):
+    task: ScheduledTaskItem
+    run: SessionRunDetail

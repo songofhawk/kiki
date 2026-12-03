@@ -33,6 +33,7 @@ from .desktop.routes import create_desktop_router
 from .dream import DreamConsolidator
 from .llm import KikiLLMClient
 from .router import DecisionRouter, FastPathService
+from .scheduler import TaskScheduler
 from .search import WebSearchService
 from .schemas import (
     AdapterInfoResponse,
@@ -60,6 +61,10 @@ from .schemas import (
     MessageTopicReassignResponse,
     RunActionResponse,
     RunResumeRequest,
+    ScheduledTaskCreateRequest,
+    ScheduledTaskItem,
+    ScheduledTaskTriggerResponse,
+    ScheduledTaskUpdateRequest,
     SessionRunDetail,
     TopicCreateRequest,
     TopicSummary,
@@ -189,6 +194,22 @@ def create_app(
         event_bus=bus,
         is_busy_provider=lambda: compute_global_kiki_status() != "idle",
     )
+
+    def _get_persisted_default_agent() -> str:
+        raw = (database.get_setting(SETTING_DEFAULT_AGENT, "auto") or "auto").strip()
+        if not raw or raw.lower() == "auto":
+            return "auto"
+        canonical = registry.try_resolve_type(raw)
+        return canonical or "auto"
+
+    task_scheduler = TaskScheduler(
+        db=database,
+        task_manager=task_manager,
+        event_bus=bus,
+        default_agent_provider=_get_persisted_default_agent,
+    )
+    tool_executor.set_scheduler(task_scheduler)
+
     auth_manager = AuthManager(
         username=cfg.auth_username,
         password_hash=cfg.auth_password_hash,
@@ -207,6 +228,7 @@ def create_app(
         database._sync_memory_markdown()
         cfg.artifacts_dir.mkdir(parents=True, exist_ok=True)
         dream_consolidator.start()
+        task_scheduler.start()
 
         # Close open SSE streams immediately on SIGTERM/SIGINT so `uvicorn --reload`
         # never deadlocks waiting for infinite /api/events connections to drain.
@@ -241,6 +263,7 @@ def create_app(
                     signal.signal(sig, prev)
                 except (ValueError, OSError):
                     pass
+            await task_scheduler.shutdown()
             await dream_consolidator.shutdown()
             await desktop_manager.shutdown()
             await fast_path.shutdown()
@@ -268,6 +291,7 @@ def create_app(
     app.state.decision_router = decision_router
     app.state.fast_path = fast_path
     app.state.dream_consolidator = dream_consolidator
+    app.state.task_scheduler = task_scheduler
     app.state.desktop_manager = desktop_manager
     app.state.auth_manager = auth_manager
     app.include_router(
@@ -588,13 +612,6 @@ def create_app(
     async def list_adapters() -> list[AdapterInfoResponse]:
         return [AdapterInfoResponse.model_validate(info.to_dict()) for info in registry.list_infos()]
 
-    def _get_persisted_default_agent() -> str:
-        raw = (database.get_setting(SETTING_DEFAULT_AGENT, "auto") or "auto").strip()
-        if not raw or raw.lower() == "auto":
-            return "auto"
-        canonical = registry.try_resolve_type(raw)
-        return canonical or "auto"
-
     @app.get("/api/settings", response_model=AppSettingsResponse)
     async def get_app_settings() -> AppSettingsResponse:
         return AppSettingsResponse(
@@ -720,6 +737,99 @@ def create_app(
     @app.post("/api/memories/consolidate")
     async def consolidate_memories_now() -> dict[str, Any]:
         return await dream_consolidator.run_once(force=True, ignore_busy=True)
+
+    # ------------------------------------------------------------------
+    # Scheduled Tasks (Cron / Interval / One-shot)
+    # ------------------------------------------------------------------
+    @app.get("/api/schedules", response_model=list[ScheduledTaskItem])
+    async def list_scheduled_tasks(
+        status: Optional[Literal["active", "paused", "completed"]] = Query(default=None),
+        include_completed: bool = Query(default=True),
+        limit: int = Query(default=100, ge=1, le=200),
+    ) -> list[ScheduledTaskItem]:
+        items = task_scheduler.list_tasks(
+            status=status,
+            include_completed=include_completed,
+            limit=limit,
+        )
+        return [ScheduledTaskItem.model_validate(item) for item in items]
+
+    @app.post("/api/schedules", response_model=ScheduledTaskItem, status_code=201)
+    async def create_scheduled_task_endpoint(
+        req: ScheduledTaskCreateRequest,
+    ) -> ScheduledTaskItem:
+        try:
+            task = task_scheduler.create_task(
+                name=req.name,
+                prompt=req.prompt,
+                schedule_type=req.schedule_type,
+                cron_expr=req.cron_expr,
+                interval_seconds=req.interval_seconds,
+                run_at=req.run_at,
+                delay_seconds=req.delay_seconds,
+                timezone_name=req.timezone,
+                topic_id=req.topic_id,
+                agent_type=req.agent_type,
+                max_runs=req.max_runs,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return ScheduledTaskItem.model_validate(task)
+
+    @app.patch("/api/schedules/{task_id}", response_model=ScheduledTaskItem)
+    async def update_scheduled_task_endpoint(
+        task_id: str,
+        req: ScheduledTaskUpdateRequest,
+    ) -> ScheduledTaskItem:
+        fields = req.model_fields_set
+        kwargs: dict[str, Any] = {}
+        if "name" in fields:
+            kwargs["name"] = req.name
+        if "prompt" in fields:
+            kwargs["prompt"] = req.prompt
+        if "schedule_type" in fields:
+            kwargs["schedule_type"] = req.schedule_type
+        if "cron_expr" in fields:
+            kwargs["cron_expr"] = req.cron_expr
+        if "interval_seconds" in fields:
+            kwargs["interval_seconds"] = req.interval_seconds
+        if "run_at" in fields:
+            kwargs["run_at"] = req.run_at
+        if "delay_seconds" in fields:
+            kwargs["delay_seconds"] = req.delay_seconds
+        if "timezone" in fields:
+            kwargs["timezone_name"] = req.timezone
+        if "topic_id" in fields:
+            kwargs["topic_id"] = req.topic_id
+        if "agent_type" in fields:
+            kwargs["agent_type"] = req.agent_type
+        if "status" in fields:
+            kwargs["status"] = req.status
+        if "max_runs" in fields:
+            kwargs["max_runs"] = req.max_runs
+        try:
+            updated = task_scheduler.update_task(task_id, **kwargs)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Scheduled task not found")
+        return ScheduledTaskItem.model_validate(updated)
+
+    @app.delete("/api/schedules/{task_id}", status_code=204)
+    async def delete_scheduled_task_endpoint(task_id: str) -> None:
+        ok = task_scheduler.delete_task(task_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Scheduled task not found")
+
+    @app.post("/api/schedules/{task_id}/run", response_model=ScheduledTaskTriggerResponse)
+    async def trigger_scheduled_task_now(task_id: str) -> ScheduledTaskTriggerResponse:
+        result = await task_scheduler.trigger_now(task_id)
+        if result is None:
+            raise HTTPException(status_code=404, detail="Scheduled task not found")
+        return ScheduledTaskTriggerResponse(
+            task=ScheduledTaskItem.model_validate(result["task"]),
+            run=SessionRunDetail.model_validate(result["run"]),
+        )
 
     # ------------------------------------------------------------------
     # Topics

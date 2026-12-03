@@ -28,6 +28,9 @@ import type {
   ReassignTopicPayload,
   ReassignTopicResponse,
   ResumeRunPayload,
+  ScheduledTask,
+  ScheduledTaskCreatePayload,
+  ScheduledTaskUpdatePayload,
   SessionRun,
   StepLog,
   Topic,
@@ -392,6 +395,11 @@ export interface SseEventHandlers {
     ended_session_id?: string | null;
   }) => void;
   onSettingsUpdated?: (payload: { settings: AppSettings }) => void;
+  onScheduledTaskUpdated?: (payload: {
+    action: 'created' | 'updated' | 'triggered' | 'deleted';
+    task?: ScheduledTask;
+    task_id?: string;
+  }) => void;
 }
 
 export function connectEventStream(handlers: SseEventHandlers): () => void {
@@ -486,6 +494,9 @@ export function connectEventStream(handlers: SseEventHandlers): () => void {
     );
     eventSource.addEventListener('settings_updated', (e) =>
       parseAndDispatch(e as MessageEvent, handlers.onSettingsUpdated)
+    );
+    eventSource.addEventListener('scheduled_task_updated', (e) =>
+      parseAndDispatch(e as MessageEvent, handlers.onScheduledTaskUpdated)
     );
   };
 
@@ -658,4 +669,59 @@ export async function consolidateMemoriesNow(): Promise<MemoryConsolidateResult>
   return requestJson<MemoryConsolidateResult>('/memories/consolidate', {
     method: 'POST',
   });
+}
+
+// ---------------------------------------------------------------------------
+// Scheduled Tasks API
+// ---------------------------------------------------------------------------
+
+export async function fetchScheduledTasks(
+  includeCompleted = true
+): Promise<ScheduledTask[]> {
+  const params = new URLSearchParams();
+  params.set('include_completed', includeCompleted ? 'true' : 'false');
+  return requestJson<ScheduledTask[]>(`/schedules?${params.toString()}`, {
+    cache: 'no-store',
+  });
+}
+
+export async function createScheduledTask(
+  payload: ScheduledTaskCreatePayload
+): Promise<ScheduledTask> {
+  return requestJson<ScheduledTask>('/schedules', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateScheduledTask(
+  taskId: string,
+  payload: ScheduledTaskUpdatePayload
+): Promise<ScheduledTask> {
+  return requestJson<ScheduledTask>(`/schedules/${encodeURIComponent(taskId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteScheduledTask(taskId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/schedules/${encodeURIComponent(taskId)}`, {
+    method: 'DELETE',
+    credentials: 'same-origin',
+  });
+  if (!res.ok) {
+    if (res.status === 401) notifyUnauthorized();
+    throw new Error(`HTTP ${res.status}`);
+  }
+}
+
+export async function triggerScheduledTaskNow(
+  taskId: string
+): Promise<{ task: ScheduledTask; run: SessionRun }> {
+  return requestJson<{ task: ScheduledTask; run: SessionRun }>(
+    `/schedules/${encodeURIComponent(taskId)}/run`,
+    {
+      method: 'POST',
+    }
+  );
 }

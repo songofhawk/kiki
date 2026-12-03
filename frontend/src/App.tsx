@@ -68,6 +68,7 @@ import LogDrawer from './components/LogDrawer';
 import ToastContainer from './components/ToastContainer';
 import WorkspaceModal from './components/WorkspaceModal';
 import MemoryModal from './components/MemoryModal';
+import ScheduledTasksModal from './components/ScheduledTasksModal';
 import DesktopTakeoverModal from './components/DesktopTakeoverModal';
 import ArtifactPreviewModal, {
   type ArtifactPreviewItem,
@@ -443,6 +444,8 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
   const [activeDrawerRunId, setActiveDrawerRunId] = useState<string | null>(null);
   const [workspaceModalOpen, setWorkspaceModalOpen] = useState(false);
   const [memoryModalOpen, setMemoryModalOpen] = useState(false);
+  const [schedulesModalOpen, setSchedulesModalOpen] = useState(false);
+  const [schedulesRefreshSignal, setSchedulesRefreshSignal] = useState(0);
   const [workspaceTargetTopic, setWorkspaceTargetTopic] = useState<Topic | null>(null);
   const [desktopModalOpen, setDesktopModalOpen] = useState(false);
   const [desktopContext, setDesktopContext] = useState<DesktopTakeoverContext | null>(null);
@@ -1107,6 +1110,9 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
         setSelectedAgentType((current) =>
           current === prevDefault ? settings.default_agent : current
         );
+      },
+      onScheduledTaskUpdated: () => {
+        setSchedulesRefreshSignal((n) => n + 1);
       },
     });
 
@@ -2056,6 +2062,7 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
             setWorkspaceModalOpen(true);
           }}
           onOpenMemoryModal={() => setMemoryModalOpen(true)}
+          onOpenSchedulesModal={() => setSchedulesModalOpen(true)}
           onReassignMessage={handleReassignMessage}
           authUsername={authUsername}
           onLogout={onLogout}
@@ -2090,6 +2097,10 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
               onOpenMemoryModal={() => {
                 setMobileSidebarOpen(false);
                 setMemoryModalOpen(true);
+              }}
+              onOpenSchedulesModal={() => {
+                setMobileSidebarOpen(false);
+                setSchedulesModalOpen(true);
               }}
               onReassignMessage={handleReassignMessage}
               authUsername={authUsername}
@@ -2769,6 +2780,16 @@ const KikiWorkspace: React.FC<KikiWorkspaceProps> = ({
         open={memoryModalOpen}
         onClose={() => setMemoryModalOpen(false)}
         onSelectTopic={(tid) => void handleSelectTopic(tid)}
+      />
+
+      {/* Scheduled Tasks Management Modal */}
+      <ScheduledTasksModal
+        open={schedulesModalOpen}
+        onClose={() => setSchedulesModalOpen(false)}
+        topics={topics}
+        adapters={adapters}
+        onSelectTopic={(tid) => void handleSelectTopic(tid)}
+        refreshSignal={schedulesRefreshSignal}
       />
 
       {/* Server Desktop Takeover Modal */}

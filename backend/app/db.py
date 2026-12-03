@@ -132,6 +132,31 @@ CREATE TABLE IF NOT EXISTS uploads (
     FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE SET NULL
 );
 
+-- 10. 定时任务表 (ScheduledTasks)
+CREATE TABLE IF NOT EXISTS scheduled_tasks (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    topic_id TEXT,
+    agent_type TEXT,
+    schedule_type TEXT CHECK(schedule_type IN ('cron', 'interval', 'once')) NOT NULL,
+    cron_expr TEXT,
+    interval_seconds INTEGER,
+    run_at DATETIME,
+    timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+    status TEXT CHECK(status IN ('active', 'paused', 'completed', 'deleted')) NOT NULL DEFAULT 'active',
+    max_runs INTEGER,
+    run_count INTEGER NOT NULL DEFAULT 0,
+    last_run_at DATETIME,
+    last_run_id TEXT,
+    last_run_status TEXT,
+    last_error TEXT,
+    next_run_at DATETIME,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(topic_id) REFERENCES topics(id) ON DELETE SET NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_messages_topic_id ON messages(topic_id);
 CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
 CREATE INDEX IF NOT EXISTS idx_session_runs_topic_id ON session_runs(topic_id);
@@ -144,6 +169,7 @@ CREATE INDEX IF NOT EXISTS idx_memories_status_cat ON memories(status, category)
 CREATE INDEX IF NOT EXISTS idx_memories_updated_at ON memories(updated_at);
 CREATE INDEX IF NOT EXISTS idx_uploads_topic_id ON uploads(topic_id);
 CREATE INDEX IF NOT EXISTS idx_uploads_message_id ON uploads(message_id);
+CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_status_next ON scheduled_tasks(status, next_run_at);
 """
 
 
@@ -2121,5 +2147,331 @@ class Database:
             return False
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM app_settings WHERE key = ?", (cleaned_key,))
+            conn.commit()
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Scheduled Tasks
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _scheduled_task_dict(row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "prompt": row["prompt"],
+            "topic_id": row["topic_id"],
+            "topic_title": row["topic_title"] if "topic_title" in keys else None,
+            "agent_type": row["agent_type"],
+            "schedule_type": row["schedule_type"],
+            "cron_expr": row["cron_expr"],
+            "interval_seconds": int(row["interval_seconds"]) if row["interval_seconds"] is not None else None,
+            "run_at": row["run_at"],
+            "timezone": row["timezone"] or "Asia/Shanghai",
+            "status": row["status"],
+            "max_runs": int(row["max_runs"]) if row["max_runs"] is not None else None,
+            "run_count": int(row["run_count"] or 0),
+            "last_run_at": row["last_run_at"],
+            "last_run_id": row["last_run_id"],
+            "last_run_status": row["last_run_status"],
+            "last_error": row["last_error"],
+            "next_run_at": row["next_run_at"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def create_scheduled_task(
+        self,
+        *,
+        name: str,
+        prompt: str,
+        schedule_type: str,
+        cron_expr: Optional[str] = None,
+        interval_seconds: Optional[int] = None,
+        run_at: Optional[str] = None,
+        timezone_name: str = "Asia/Shanghai",
+        topic_id: Optional[str] = None,
+        agent_type: Optional[str] = None,
+        max_runs: Optional[int] = None,
+        next_run_at: Optional[str] = None,
+        status: str = "active",
+        task_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        clean_name = (name or "").strip()
+        clean_prompt = (prompt or "").strip()
+        if not clean_name:
+            raise ValueError("Scheduled task name cannot be empty")
+        if not clean_prompt:
+            raise ValueError("Scheduled task prompt cannot be empty")
+        if schedule_type not in ("cron", "interval", "once"):
+            raise ValueError(f"Invalid schedule_type: {schedule_type}")
+        if status not in ("active", "paused", "completed", "deleted"):
+            raise ValueError(f"Invalid scheduled task status: {status}")
+
+        sid = task_id or _new_id("sched")
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO scheduled_tasks (
+                    id, name, prompt, topic_id, agent_type,
+                    schedule_type, cron_expr, interval_seconds, run_at, timezone,
+                    status, max_runs, run_count, next_run_at, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                """,
+                (
+                    sid,
+                    clean_name[:120],
+                    clean_prompt,
+                    topic_id,
+                    agent_type,
+                    schedule_type,
+                    cron_expr,
+                    interval_seconds,
+                    run_at,
+                    timezone_name or "Asia/Shanghai",
+                    status,
+                    max_runs,
+                    next_run_at,
+                    now,
+                    now,
+                ),
+            )
+            conn.commit()
+            row = conn.execute(
+                """
+                SELECT s.*, t.title AS topic_title
+                FROM scheduled_tasks s
+                LEFT JOIN topics t ON t.id = s.topic_id
+                WHERE s.id = ?
+                """,
+                (sid,),
+            ).fetchone()
+            return self._scheduled_task_dict(row)
+
+    def get_scheduled_task(self, task_id: str) -> Optional[dict[str, Any]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT s.*, t.title AS topic_title
+                FROM scheduled_tasks s
+                LEFT JOIN topics t ON t.id = s.topic_id
+                WHERE s.id = ? AND s.status != 'deleted'
+                """,
+                (task_id,),
+            ).fetchone()
+            return self._scheduled_task_dict(row) if row else None
+
+    def list_scheduled_tasks(
+        self,
+        *,
+        status: Optional[str] = None,
+        include_completed: bool = True,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses = ["s.status != 'deleted'"]
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("s.status = ?")
+            params.append(status)
+        elif not include_completed:
+            clauses.append("s.status IN ('active', 'paused')")
+        params.append(max(1, min(int(limit or 100), 200)))
+        where_sql = " AND ".join(clauses)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT s.*, t.title AS topic_title
+                FROM scheduled_tasks s
+                LEFT JOIN topics t ON t.id = s.topic_id
+                WHERE {where_sql}
+                ORDER BY
+                    CASE s.status
+                        WHEN 'active' THEN 0
+                        WHEN 'paused' THEN 1
+                        ELSE 2
+                    END ASC,
+                    COALESCE(s.next_run_at, '9999-12-31T23:59:59Z') ASC,
+                    s.created_at DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [self._scheduled_task_dict(r) for r in rows]
+
+    def list_due_scheduled_tasks(self, now_iso: Optional[str] = None, limit: int = 20) -> list[dict[str, Any]]:
+        cutoff = now_iso or utc_now_iso()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.*, t.title AS topic_title
+                FROM scheduled_tasks s
+                LEFT JOIN topics t ON t.id = s.topic_id
+                WHERE s.status = 'active'
+                  AND s.next_run_at IS NOT NULL
+                  AND s.next_run_at <= ?
+                ORDER BY s.next_run_at ASC
+                LIMIT ?
+                """,
+                (cutoff, max(1, min(int(limit or 20), 100))),
+            ).fetchall()
+            return [self._scheduled_task_dict(r) for r in rows]
+
+    def update_scheduled_task(
+        self,
+        task_id: str,
+        *,
+        name: Optional[str] = None,
+        prompt: Optional[str] = None,
+        topic_id: Any = ...,
+        agent_type: Any = ...,
+        schedule_type: Optional[str] = None,
+        cron_expr: Any = ...,
+        interval_seconds: Any = ...,
+        run_at: Any = ...,
+        timezone_name: Optional[str] = None,
+        status: Optional[str] = None,
+        max_runs: Any = ...,
+        next_run_at: Any = ...,
+        last_run_at: Any = ...,
+        last_run_id: Any = ...,
+        last_run_status: Any = ...,
+        last_error: Any = ...,
+        run_count: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        fields: list[str] = []
+        values: list[Any] = []
+        if name is not None:
+            clean_name = name.strip()
+            if not clean_name:
+                raise ValueError("Scheduled task name cannot be empty")
+            fields.append("name = ?")
+            values.append(clean_name[:120])
+        if prompt is not None:
+            clean_prompt = prompt.strip()
+            if not clean_prompt:
+                raise ValueError("Scheduled task prompt cannot be empty")
+            fields.append("prompt = ?")
+            values.append(clean_prompt)
+        if topic_id is not ...:
+            fields.append("topic_id = ?")
+            values.append(topic_id)
+        if agent_type is not ...:
+            fields.append("agent_type = ?")
+            values.append(agent_type)
+        if schedule_type is not None:
+            if schedule_type not in ("cron", "interval", "once"):
+                raise ValueError(f"Invalid schedule_type: {schedule_type}")
+            fields.append("schedule_type = ?")
+            values.append(schedule_type)
+        if cron_expr is not ...:
+            fields.append("cron_expr = ?")
+            values.append(cron_expr)
+        if interval_seconds is not ...:
+            fields.append("interval_seconds = ?")
+            values.append(interval_seconds)
+        if run_at is not ...:
+            fields.append("run_at = ?")
+            values.append(run_at)
+        if timezone_name is not None:
+            fields.append("timezone = ?")
+            values.append(timezone_name)
+        if status is not None:
+            if status not in ("active", "paused", "completed", "deleted"):
+                raise ValueError(f"Invalid scheduled task status: {status}")
+            fields.append("status = ?")
+            values.append(status)
+        if max_runs is not ...:
+            fields.append("max_runs = ?")
+            values.append(max_runs)
+        if next_run_at is not ...:
+            fields.append("next_run_at = ?")
+            values.append(next_run_at)
+        if last_run_at is not ...:
+            fields.append("last_run_at = ?")
+            values.append(last_run_at)
+        if last_run_id is not ...:
+            fields.append("last_run_id = ?")
+            values.append(last_run_id)
+        if last_run_status is not ...:
+            fields.append("last_run_status = ?")
+            values.append(last_run_status)
+        if last_error is not ...:
+            fields.append("last_error = ?")
+            values.append(last_error)
+        if run_count is not None:
+            fields.append("run_count = ?")
+            values.append(max(0, int(run_count)))
+
+        if not fields:
+            return self.get_scheduled_task(task_id)
+
+        fields.append("updated_at = ?")
+        values.append(utc_now_iso())
+        values.append(task_id)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE scheduled_tasks SET {', '.join(fields)} WHERE id = ? AND status != 'deleted'",
+                values,
+            )
+            conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                """
+                SELECT s.*, t.title AS topic_title
+                FROM scheduled_tasks s
+                LEFT JOIN topics t ON t.id = s.topic_id
+                WHERE s.id = ?
+                """,
+                (task_id,),
+            ).fetchone()
+            return self._scheduled_task_dict(row) if row else None
+
+    def sync_scheduled_task_run_status(
+        self,
+        run_id: str,
+        *,
+        run_status: str,
+        error_message: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Sync completion/failure status from a finished SessionRun back onto its scheduled task."""
+        now = utc_now_iso()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM scheduled_tasks WHERE last_run_id = ? AND status != 'deleted'",
+                (run_id,),
+            ).fetchone()
+            if not row:
+                return None
+            tid = row["id"]
+            conn.execute(
+                """
+                UPDATE scheduled_tasks
+                SET last_run_status = ?, last_error = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (run_status, error_message, now, tid),
+            )
+            conn.commit()
+            updated = conn.execute(
+                """
+                SELECT s.*, t.title AS topic_title
+                FROM scheduled_tasks s
+                LEFT JOIN topics t ON t.id = s.topic_id
+                WHERE s.id = ?
+                """,
+                (tid,),
+            ).fetchone()
+            return self._scheduled_task_dict(updated) if updated else None
+
+    def delete_scheduled_task(self, task_id: str) -> bool:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE scheduled_tasks SET status = 'deleted', next_run_at = NULL, updated_at = ? WHERE id = ? AND status != 'deleted'",
+                (now, task_id),
+            )
             conn.commit()
             return cur.rowcount > 0
